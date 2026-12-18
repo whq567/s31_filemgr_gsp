@@ -56,6 +56,7 @@ static atomic_int s_conn_state = 0;   /* 0=未连接 1=连接中 2=已连接 3=�
 static bt_link_t s_link; // mutated only on the audio worker
 static atomic_uint s_retries;
 static atomic_bool s_stalled;
+static atomic_bool s_waiting;
 static portMUX_TYPE s_peer_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_bd_addr_t s_peer;
 static bool s_peer_valid;
@@ -163,6 +164,7 @@ static void link_event(bt_link_event_t event, uint8_t *addr)
         portEXIT_CRITICAL(&s_peer_lock);
     }
     s_stalled = s_link.stalled;
+    s_waiting = s_link.recover;
     s_retries = s_link.retries;
     if (!s_link.connected) s_conn_state = s_link.want ? 1 : 0;
     if (cmd == BT_ACT_READY) {
@@ -274,7 +276,7 @@ static void music_bt_task(void *arg)
     int64_t last = 0;
     for (;;) {
         // No heartbeat messages competing with connection events for queue slots.
-        bool tick = s_inited && (s_link.valid || s_link.want);
+        bool tick = s_inited && (s_link.valid || s_link.want || s_link.recover);
         bool got = xQueueReceive(s_queue, &m, tick ? pdMS_TO_TICKS(100) : portMAX_DELAY) == pdTRUE;
         if (!got) {
             if (s_inited) handle_event(BT_EVT_HEARTBEAT, NULL);
@@ -295,6 +297,7 @@ static void music_bt_task(void *arg)
             s_link = (bt_link_t){0};
             s_retries = 0;
             s_stalled = false;
+            s_waiting = false;
             portENTER_CRITICAL(&s_peer_lock);
             s_peer_valid = false;
             portEXIT_CRITICAL(&s_peer_lock);
@@ -378,6 +381,7 @@ const char *music_bt_state_str(void)
 {
     if (!settings_bt_ready()) return "已关闭";
     if (s_stalled) return "请重启蓝牙";
+    if (s_waiting) return "等待重连";
     if (s_conn_state == 1 && s_retries) return "重连中";
     switch (s_conn_state) {
     case 0:
@@ -394,3 +398,4 @@ const char *music_bt_state_str(void)
 }
 
 bool music_bt_connecting(void) { return s_inited && s_conn_state == 1; }
+bool music_bt_waiting(void) { return s_inited && s_waiting; }

@@ -23,6 +23,7 @@
 #include "esp_err.h"
 
 #include "esp_wifi.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "nvs_flash.h"
@@ -139,7 +140,7 @@ static radio_t s_radio[RADIO_COUNT] = {
 };
 static TaskHandle_t s_radio_task;
 static atomic_bool s_scan_done;
-static bool s_scanning;
+static atomic_bool s_scanning;
 static void radio_refresh(int id);
 static void radio_click(lv_event_t *e);
 static void radio_enable_button(lv_obj_t *button, bool enable);
@@ -370,6 +371,33 @@ static int s_ap_cnt = 0;
 static bool s_wifi_inited = false;
 static bool s_wifi_events_ready;
 static atomic_bool s_sta_stopped;
+static atomic_bool s_wifi_online, s_wifi_joining;
+static atomic_uint s_wifi_retry_at, s_wifi_attempt;
+#define WIFI_RETRY_BIT (1U << RADIO_COUNT)
+
+static uint32_t wifi_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
+
+static void wifi_retry_later(void)
+{
+    static const unsigned delays[]={2,5,10,20,45,60};
+    unsigned i=atomic_load(&s_wifi_attempt);
+    if (i<5) atomic_store(&s_wifi_attempt,i+1);
+    unsigned at=wifi_ms()+delays[i]*1000;
+    atomic_store(&s_wifi_retry_at,at?at:1);
+    ESP_LOGI(TAG,"STA retry in %u s",delays[i]);
+}
+
+static void wifi_join(void)
+{
+    s_wifi_retry_at=0;
+    s_wifi_joining=true;
+    esp_err_t err=esp_wifi_connect();
+    ESP_LOGI(TAG,"STA join: %s",esp_err_to_name(err));
+    if (err!=ESP_OK) {
+        s_wifi_joining=false;
+        wifi_retry_later();
+    }
+}
 
 static void wifi_set_status(const char *txt)
 {
@@ -395,16 +423,32 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             return;
         }
         if (id == WIFI_EVENT_STA_CONNECTED) {
-            wifi_set_status("已连接");
+            s_wifi_retry_at=0;
+            wifi_set_status("已连接，等待 IP");
         } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
-            wifi_set_status("未连接 / 连接失败");
+            s_wifi_online=s_wifi_joining=false;
+            unsigned reason=((wifi_event_sta_disconnected_t *)data)->reason;
+            ESP_LOGW(TAG,"STA down reason=%u",reason);
+            if (reason==WIFI_REASON_AUTH_FAIL && s_wifi_attempt>=2) {
+                s_wifi_retry_at=0;
+                wifi_set_status("认证失败，请检查密码");
+            } else {
+                wifi_retry_later();
+                wifi_set_status("未连接，等待重试");
+            }
         }
     } else if (base == IP_EVENT) {
         if (id == IP_EVENT_STA_GOT_IP) {
+            s_wifi_online=true;
+            s_wifi_joining=false;
+            s_wifi_retry_at=s_wifi_attempt=0;
+            ESP_LOGI(TAG,"STA got IP");
             desk_clock_network_ready();
             wifi_set_status("已连接（已获取 IP）");
             wifi_config_t wc = {0};
             if (esp_wifi_get_config(WIFI_IF_STA, &wc) == ESP_OK && wc.sta.ssid[0]) {
+                if (s_have_wifi_cfg && !strncmp(s_saved_ssid,(char *)wc.sta.ssid,32) &&
+                    !strncmp(s_saved_pass,(char *)wc.sta.password,64)) return;
                 snprintf(s_saved_ssid, sizeof(s_saved_ssid), "%.32s", (char *)wc.sta.ssid);
                 snprintf(s_saved_pass, sizeof(s_saved_pass), "%.64s", (char *)wc.sta.password);
                 s_have_wifi_cfg = true;
@@ -419,6 +463,8 @@ static esp_err_t wifi_power(bool on)
     static esp_netif_t *sta;
     if (!on) {
         s_radio[RADIO_WIFI].on = false;
+        s_wifi_online=s_wifi_joining=false;
+        s_wifi_retry_at=s_wifi_attempt=0;
         atomic_store(&s_sta_stopped, false);
         esp_wifi_scan_stop();
         // esp_wifi_stop disconnects the station. Avoid queueing a second disconnect.
@@ -466,14 +512,15 @@ static esp_err_t wifi_power(bool on)
         s_wifi_events_ready = true;
     }
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi mode");
+    s_wifi_retry_at=s_wifi_attempt=0;
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start");
     s_radio[RADIO_WIFI].on = true;
     if (s_have_wifi_cfg) {
         wifi_config_t wc = {0};
         memcpy(wc.sta.ssid, s_saved_ssid, sizeof(wc.sta.ssid));
         memcpy(wc.sta.password, s_saved_pass, sizeof(wc.sta.password));
-        if (esp_wifi_set_config(WIFI_IF_STA, &wc) != ESP_OK || esp_wifi_connect() != ESP_OK)
-            ESP_LOGW(TAG, "Wi-Fi 自动连接失败");
+        if (esp_wifi_set_config(WIFI_IF_STA, &wc) == ESP_OK) wifi_join();
+        else ESP_LOGW(TAG, "Wi-Fi 自动连接配置失败");
     }
     return ESP_OK;
 }
@@ -491,10 +538,13 @@ static void wifi_connect_cb(const char *password)
     wifi_config_t wc = {0};
     snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%s", (char *)s_aps[idx].ssid);
     snprintf((char *)wc.sta.password, sizeof(wc.sta.password), "%s", password);
-    esp_wifi_set_config(WIFI_IF_STA, &wc);
-    esp_wifi_connect();
-    lv_label_set_text(s_wifi_stat_lbl, "连接中...");
-    ESP_LOGI(TAG, "连接 Wi-Fi: %s", (char *)s_aps[idx].ssid);
+    s_wifi_retry_at=s_wifi_attempt=0;
+    if (esp_wifi_set_config(WIFI_IF_STA, &wc)!=ESP_OK) {
+        lv_label_set_text(s_wifi_stat_lbl,"网络忙，请重试");
+        return;
+    }
+    wifi_join();
+    lv_label_set_text(s_wifi_stat_lbl, s_wifi_joining?"连接中...":"等待重试");
 }
 
 static void wifi_row_cb(lv_event_t *e)
@@ -514,6 +564,10 @@ static void wifi_scan_and_show(void)
 {
     radio_t *r = &s_radio[RADIO_WIFI];
     if (!s_wifi_list || !r->on || r->busy || s_scanning) return;
+    if (s_wifi_joining) {
+        lv_label_set_text(s_wifi_stat_lbl,"正在连接，稍后再扫描");
+        return;
+    }
     lv_obj_clean(s_wifi_list);
     s_ap_cnt = 0;
     s_scan_done = false;
@@ -547,7 +601,7 @@ static void wifi_scan_finish(void)
         lv_obj_add_event_cb(b, wifi_row_cb, LV_EVENT_CLICKED, NULL);
     }
     char st[64];
-    snprintf(st, sizeof(st), "找到 %d 个网络", s_ap_cnt);
+    snprintf(st, sizeof(st), "%s找到 %d 个网络", s_wifi_online?"已连接  ":"", s_ap_cnt);
     lv_label_set_text(s_wifi_stat_lbl, st);
     set_cjk(s_wifi_list);
 }
@@ -995,7 +1049,7 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
             }
         }
         if (example_lvgl_lock(50)) {
-            if (s_bt_list && !s_selecting && settings_bt_ready() && !s_radio[RADIO_BT].busy)
+            if (s_bt_list && (!s_selecting || music_bt_waiting()) && settings_bt_ready() && !s_radio[RADIO_BT].busy)
                 bt_disc_add(name, param->disc_res.bda);
             example_lvgl_unlock();
         }
@@ -1004,7 +1058,7 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         s_bt_searching = inq;
         if (example_lvgl_lock(50)) {
             if (inq) {
-                if (s_bt_stat_lbl && !s_selecting && !s_radio[RADIO_BT].busy &&
+                if (s_bt_stat_lbl && (!s_selecting || music_bt_waiting()) && !s_radio[RADIO_BT].busy &&
                     !s_bt_scan_canceled) {
                     s_bt_retry_status = false;
                     s_bt_retry_shown = -1;
@@ -1015,7 +1069,7 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
                              s_bt_disconnecting;
                 s_bt_scan_timed_out = false;
                 s_bt_scan_canceled = false;
-                if (!quiet && s_bt_stat_lbl && !s_selecting &&
+                if (!quiet && s_bt_stat_lbl && (!s_selecting || music_bt_waiting()) &&
                     !s_radio[RADIO_BT].busy) {
                     lv_label_set_text(s_bt_stat_lbl, "搜索完成");
                 }
@@ -1090,6 +1144,9 @@ static esp_err_t bt_start(void)
         if (sscanf(s_saved_bt_addr, "%x:%x:%x:%x:%x:%x",
                    &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
             for (int i = 0; i < 6; i++) s_spp_target[i] = (uint8_t)b[i];
+            // Give an in-flight STA association a head start before paging.
+            for (int i=0; i<25 && s_wifi_joining && !s_wifi_online; ++i)
+                vTaskDelay(pdMS_TO_TICKS(100));
             music_bt_connect(s_spp_target);
         }
     }
@@ -1118,7 +1175,7 @@ static void bt_sync_controls(void)
     if (!s_bt_page) return;
     radio_t *r = &s_radio[RADIO_BT];
     bool available = settings_bt_ready() && s_radio_task && !r->busy;
-    bool connecting = s_selecting || s_bt_pending_connect ||
+    bool connecting = (s_selecting && !music_bt_waiting()) || s_bt_pending_connect ||
                       (available && music_bt_connecting());
     if (r->scan) {
         radio_enable_button(r->scan, available && !s_bt_searching && !connecting &&
@@ -1126,7 +1183,7 @@ static void bt_sync_controls(void)
     }
     if (s_bt_disc_btn) {
         bool active = available && !s_bt_disconnecting &&
-                      (music_bt_connected() || music_bt_connecting() ||
+                      (music_bt_connected() || music_bt_connecting() || music_bt_waiting() ||
                        s_selecting || s_bt_pending_connect);
         radio_enable_button(s_bt_disc_btn, active);
     }
@@ -1136,7 +1193,7 @@ static void bt_disconnect_cb(lv_event_t *e)
 {
     (void)e;
     if (!settings_bt_ready() || s_radio[RADIO_BT].busy) return;
-    bool active = music_bt_connected() || music_bt_connecting() ||
+    bool active = music_bt_connected() || music_bt_connecting() || music_bt_waiting() ||
                   s_selecting || s_bt_pending_connect;
     if (!active) {
         if (s_bt_stat_lbl) lv_label_set_text(s_bt_stat_lbl, "当前未连接");
@@ -1230,6 +1287,9 @@ static void bt_tick(void)
                     }
                 }
             }
+        } else if (music_bt_waiting()) {
+            s_bt_retry_status=false;
+            if (s_bt_stat_lbl) lv_label_set_text(s_bt_stat_lbl,"等待重连，可扫描或断开");
         } else if (!s_selecting) {
             s_bt_retry_status = false;
             s_bt_retry_shown = -1;
@@ -1238,6 +1298,8 @@ static void bt_tick(void)
                                   connected ? "蓝牙音频已连接" : "连接失败，请重试");
             }
         }
+    } else if (!s_bt_was_connected && connected && !s_bt_searching) {
+        if (s_bt_stat_lbl) lv_label_set_text(s_bt_stat_lbl,"蓝牙音频已连接");
     } else if (s_bt_was_connected && !connected && !connecting && !s_bt_searching) {
         if (s_bt_stat_lbl) lv_label_set_text(s_bt_stat_lbl, "连接已断开");
     }
@@ -1253,7 +1315,7 @@ static void bt_scan_cb(lv_event_t *e)
 {
     (void)e;
     if (!s_bt_list || !settings_bt_ready() || s_radio[RADIO_BT].busy) return;
-    if (s_bt_searching || s_selecting || s_bt_pending_connect ||
+    if (s_bt_searching || (s_selecting && !music_bt_waiting()) || s_bt_pending_connect ||
         s_bt_disconnecting || music_bt_connecting()) {
         return;
     }
@@ -1530,6 +1592,16 @@ static void pull_timer_cb(lv_timer_t *t)
         }
     }
     if (atomic_exchange(&s_scan_done, false)) wifi_scan_finish();
+    static bool was_online;
+    bool online=atomic_load(&s_wifi_online);
+    if (was_online!=online) {
+        was_online=online;
+        if (s_radio[RADIO_WIFI].quick && !s_radio[RADIO_WIFI].power) radio_refresh(RADIO_WIFI);
+    }
+    unsigned due=atomic_load(&s_wifi_retry_at);
+    if (due && settings_wifi_ready() && !s_radio[RADIO_WIFI].busy && !s_scanning &&
+        (int32_t)(wifi_ms()-due)>=0 && atomic_compare_exchange_strong(&s_wifi_retry_at,&due,0))
+        xTaskNotify(s_radio_task,WIFI_RETRY_BIT,eSetBits);
     bt_tick();
     if (!s_indev) {
         s_indev = lv_indev_get_next(NULL);
@@ -1580,6 +1652,8 @@ static void radio_refresh(int id)
     bool failed = !r->busy && r->failed;
     const char *progress = r->target ? "开启中..." : "关闭中...";
     const char *state = r->busy ? progress : failed ? (on ? "开!" : "关!") : on ? "开" : "关";
+    if (id==RADIO_WIFI && on && !r->busy && !failed)
+        state=s_wifi_online?"已连接":"未连接";
     if (r->quick) {
         const theme_menu_element_t *item = lv_obj_get_user_data(r->quick);
         lv_label_set_text_fmt(theme_button_label(r->quick), "%s %s", item->title, state);
@@ -1619,6 +1693,8 @@ static void radio_refresh(int id)
         if (connecting) lv_label_set_text(status, "连接中（蓝牙音频）...");
         else lv_label_set_text_fmt(status, "已开启  %s", music_bt_state_str());
     } else if (s_scanning) lv_label_set_text(status, "扫描中...");
+    else if (s_wifi_joining) lv_label_set_text(status,"正在连接已保存网络");
+    else if (s_wifi_online) lv_label_set_text(status,"已连接（已获取 IP）");
     else wifi_scan_and_show();
 }
 
@@ -1669,6 +1745,11 @@ static void radio_worker(void *arg)
     uint32_t bits;
     for (;;) {
         xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+        if ((bits&WIFI_RETRY_BIT) && !(bits&(1U<<RADIO_WIFI)) &&
+            settings_wifi_ready() && !s_wifi_online && !s_wifi_joining && !s_wifi_retry_at) {
+            if (s_scanning) wifi_retry_later();
+            else wifi_join();
+        }
         for (int i = 0; i < RADIO_COUNT; i++) {
             if (!(bits & (1U << i))) continue;
             radio_t *r = &s_radio[i];

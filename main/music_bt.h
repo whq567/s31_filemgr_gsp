@@ -34,3 +34,4 @@ const char *music_bt_state_str(void);
 #endif
 
 bool music_bt_connecting(void);
+bool music_bt_waiting(void);

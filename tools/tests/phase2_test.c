@@ -405,8 +405,25 @@ static void test_retry_boundaries_down_and_reset(void)
     CHECK(bt_link_step(&l, BT_LINK_TICK, NULL, d3, false) == BT_ACT_CONNECT);
 
     t = d3 + 1;
-    CHECK(bt_link_step(&l, BT_LINK_DOWN, A, t, false) == BT_ACT_FAILED);
-    CHECK(!l.valid && !l.want && l.blocked && l.retries == 3);
+    CHECK(bt_link_step(&l, BT_LINK_DOWN, A, t, false) == BT_ACT_NONE);
+    CHECK(!l.valid && !l.want && l.blocked && l.retries == 3 && l.recover);
+    bt_link_t slow=l, cancel=l, late=l;
+    CHECK(bt_link_step(&late,BT_LINK_UP,B,t+1,false)==BT_ACT_REJECT);
+    CHECK(bt_link_step(&late,BT_LINK_UP,A,t+2,false)==BT_ACT_READY);
+    CHECK(!late.recover && late.connected && !late.blocked);
+    CHECK(bt_link_step(&cancel,BT_LINK_CANCEL,NULL,t+1,false)==BT_ACT_NONE);
+    CHECK(bt_link_step(&cancel,BT_LINK_TICK,NULL,t+90*SECOND,false)==BT_ACT_NONE);
+    CHECK(bt_link_step(&cancel,BT_LINK_UP,A,t+91*SECOND,false)==BT_ACT_REJECT);
+    int64_t at=t;
+    for (int i=0;i<3;i++) {
+        at+=(15*SECOND)<<i;
+        CHECK(bt_link_step(&slow,BT_LINK_TICK,NULL,at-1,false)==BT_ACT_NONE);
+        CHECK(bt_link_step(&slow,BT_LINK_TICK,NULL,at,true)==BT_ACT_NONE);
+        CHECK(bt_link_step(&slow,BT_LINK_TICK,NULL,at,false)==BT_ACT_CONNECT);
+        at+=SECOND;
+        CHECK(bt_link_step(&slow,BT_LINK_DOWN,A,at,false)==(i<2?BT_ACT_NONE:BT_ACT_FAILED));
+    }
+    CHECK(!slow.recover && !slow.want);
 
     /* Another target clears blocked/retries and bypasses the old backoff. */
     t += SECOND;

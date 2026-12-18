@@ -14,7 +14,8 @@ typedef enum {
 typedef struct {
     uint8_t active[6], target[6];
     bool valid, want, closing, connected, blocked, stalled;
-    unsigned retries, close_attempts;
+    unsigned retries, close_attempts, slow_attempts;
+    bool recover;
     int64_t deadline;
 } bt_link_t;
 

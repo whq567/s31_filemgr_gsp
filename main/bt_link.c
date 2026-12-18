@@ -52,6 +52,8 @@ bt_link_action_t bt_link_step(bt_link_t *l, bt_link_event_t event,
 {
     if (event == BT_LINK_SELECT) {
         if (!addr) return BT_ACT_NONE;
+        l->recover = false;
+        l->slow_attempts = 0;
         if (l->want && same(l->target,addr))
             return l->connected ? BT_ACT_READY : BT_ACT_NONE;
         memcpy(l->target,addr,6);
@@ -67,12 +69,19 @@ bt_link_action_t bt_link_step(bt_link_t *l, bt_link_event_t event,
         return dial(l,now,scanning);
     }
     if (event == BT_LINK_CANCEL) {
+        l->recover = false;
+        l->slow_attempts = 0;
         l->blocked = true;
         l->want = false;
         l->retries = 0;
         return l->valid && !l->closing ? close_active(l,now) : BT_ACT_NONE;
     }
     if (event == BT_LINK_TICK) {
+        if (l->recover && !scanning && now >= l->deadline) {
+            l->recover = l->blocked = false;
+            l->want = true;
+            ++l->slow_attempts;
+        }
         if (!l->valid) return dial(l,now,scanning);
         if (!l->connected && !l->stalled && now >= l->deadline) return close_active(l,now);
         return BT_ACT_NONE;
@@ -86,7 +95,18 @@ bt_link_action_t bt_link_step(bt_link_t *l, bt_link_event_t event,
     if (!addr) return BT_ACT_NONE;
     if (l->valid && !same(l->active,addr))
         return event == BT_LINK_UP ? BT_ACT_REJECT : BT_ACT_NONE;
-    if (event == BT_LINK_DOWN) return l->valid ? release(l,now) : BT_ACT_NONE;
+    if (event == BT_LINK_DOWN) {
+        if (!l->valid) return BT_ACT_NONE;
+        bt_link_action_t action=release(l,now);
+        // A page timeout can race the speaker paging us. Leave gaps for
+        // inbound connections, and never retry an explicit cancellation.
+        if (action==BT_ACT_FAILED && l->slow_attempts<3) {
+            l->recover=true;
+            l->deadline=now + ((15*SECOND) << l->slow_attempts);
+            return BT_ACT_NONE;
+        }
+        return action;
+    }
     if (event == BT_LINK_CLOSING) {
         if (l->valid && !l->closing) {
             l->connected = false;
@@ -97,6 +117,9 @@ bt_link_action_t bt_link_step(bt_link_t *l, bt_link_event_t event,
     }
     if (event != BT_LINK_CONNECTING && event != BT_LINK_UP) return BT_ACT_NONE;
     if (!l->valid) {
+        if (l->recover && same(l->target,addr)) {
+            l->blocked=l->recover=false;
+        }
         if (l->blocked || (l->want && !same(l->target,addr)))
             return event == BT_LINK_UP ? BT_ACT_REJECT : BT_ACT_NONE;
         memcpy(l->active,addr,6);
@@ -108,6 +131,7 @@ bt_link_action_t bt_link_step(bt_link_t *l, bt_link_event_t event,
     if (!l->want || l->closing || !same(l->target,addr))
         return close_active(l,now); // disconnect may be ignored during OPENING
     l->connected = true;
+    l->slow_attempts = 0;
     l->retries = 0;
     return BT_ACT_READY;
 }
