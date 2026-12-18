@@ -165,6 +165,8 @@ static void tile_action_cb(lv_event_t *e)
         home_hide();
         filemgr_show();
         filemgr_rescan();
+        music_ui_rescan();
+        video_ui_rescan();
         break;
     case THEME_HOME_ACTION_ABOUT:
         home_show_about();

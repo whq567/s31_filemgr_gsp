@@ -402,6 +402,28 @@ static uint64_t uptime_seconds(void)
     return esp_timer_get_time() / 1000000;
 }
 
+static bool read_progress(const char *space, pet_progress_t *out)
+{
+    nvs_handle_t handle;
+    if (nvs_open(space, NVS_READONLY, &handle) != ESP_OK) return false;
+    size_t size = sizeof(*out);
+    esp_err_t err = nvs_get_blob(handle, profile.id, out, &size);
+    nvs_close(handle);
+    return err == ESP_OK && size == sizeof(*out) && pet_progress_valid(out);
+}
+
+static esp_err_t write_progress(const char *space, const pet_progress_t *progress)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(space, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, profile.id, progress, sizeof(*progress));
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    return err;
+}
+
 static void load_profile(void)
 {
     if (profile_loaded) return;
@@ -423,25 +445,24 @@ static void load_profile(void)
     }
 
     pet_progress_t saved;
-    bool valid = false;
-    nvs_handle_t nvs;
-    if (nvs_open("pet_care_v1", NVS_READONLY, &nvs) == ESP_OK) {
-        size_t size = sizeof(saved);
-        valid = nvs_get_blob(nvs, profile.id, &saved, &size) == ESP_OK && size == sizeof(saved);
-        nvs_close(nvs);
+    bool valid = read_progress("pet_care_v1", &saved);
+    if (!valid && read_progress("pet_care_bak", &saved)) {
+        ESP_LOGW(TAG, "Restored previous pet progress");
+        valid = true;
     }
     pet_care_init(&care, valid ? &saved : NULL, uptime_seconds());
 }
 
 static void save_care(void)
 {
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open("pet_care_v1", NVS_READWRITE, &nvs);
-    if (err == ESP_OK) {
-        err = nvs_set_blob(nvs, profile.id, &care.progress, sizeof(care.progress));
-        if (err == ESP_OK) err = nvs_commit(nvs);
-        nvs_close(nvs);
+    pet_progress_t previous;
+    if (!pet_progress_valid(&care.progress)) return;
+    if (read_progress("pet_care_v1", &previous)) {
+        if (!memcmp(&previous, &care.progress, sizeof(previous))) return;
+        if (write_progress("pet_care_bak", &previous) != ESP_OK)
+            ESP_LOGW(TAG, "Pet backup unavailable");
     }
+    esp_err_t err = write_progress("pet_care_v1", &care.progress);
     if (err != ESP_OK) ESP_LOGW(TAG, "Care save: %s", esp_err_to_name(err));
 }
 

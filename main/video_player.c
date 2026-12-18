@@ -38,6 +38,8 @@
 #include "lvgl.h"
 
 #include "video_player.h"
+#include "media_index.h"
+#include "video_parts.h"
 #include "music_player.h"
 #include "music_bt.h"
 
@@ -151,6 +153,10 @@ static char s_err[256] = "";
 /* ---------------- 视频文件扫描 ---------------- */
 static video_file_t *s_files = NULL;
 static int s_file_count = 0;
+static size_t s_file_capacity;
+static bool s_scan_full, s_scan_error;
+
+bool video_player_scan_incomplete(void) { return s_scan_full || s_scan_error; }
 
 static bool is_video(const char *name)
 {
@@ -162,41 +168,6 @@ static bool is_video(const char *name)
         return true;
     }
     return false;
-}
-
-// Only the converter's trailing _partNNN.avi convention participates.
-static bool avi_part_path(const char *first, unsigned number, char path[VIDEO_PATH_MAX])
-{
-    size_t len = strlen(first);
-    if (len <= 12 || len >= VIDEO_PATH_MAX || number < 1 || number > 999 ||
-        strcasecmp(first + len - 12, "_part001.avi")) return false;
-    memcpy(path, first, len + 1);
-    path[len-7] = '0' + number/100;
-    path[len-6] = '0' + number/10%10;
-    path[len-5] = '0' + number%10;
-    return true;
-}
-
-static int group_video_parts(video_file_t *files, int count)
-{
-    char path[VIDEO_PATH_MAX];
-    for (int i = 0; i < count; ++i) files[i].parts = 1;
-    for (int i = 0; i < count; ++i) {
-        for (int n = 2; n <= count && avi_part_path(files[i].path, n, path); ++n) {
-            int j = 0;
-            while (j < count && strcasecmp(files[j].path, path)) ++j;
-            if (j == count) break;
-            files[j].parts = 0;
-            files[i].parts++;
-        }
-    }
-    int kept = 0;
-    for (int i = 0; i < count; ++i) {
-        if (!files[i].parts) continue;
-        if (kept != i) files[kept] = files[i];
-        kept++;
-    }
-    return kept;
 }
 
 void video_file_title(const video_file_t *file, char title[VIDEO_PATH_MAX])
@@ -212,15 +183,16 @@ void video_file_title(const video_file_t *file, char title[VIDEO_PATH_MAX])
 
 static void scan_dir(const char *dir, int depth)
 {
-    if (s_file_count >= VIDEO_MAX_FILES) {
+    if (s_scan_full) {
         return;
     }
     DIR *d = opendir(dir);
     if (!d) {
+        s_scan_error = true;
         return;
     }
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && s_file_count < VIDEO_MAX_FILES) {
+    while (!s_scan_full && (ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') {
             continue;
         }
@@ -230,10 +202,12 @@ static void scan_dir(const char *dir, int depth)
         char path[VIDEO_PATH_MAX];
         int n = snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
         if (n < 0 || n >= (int)sizeof(path)) {
+            s_scan_error = true;
             continue;
         }
         struct stat st;
         if (stat(path, &st) != 0) {
+            s_scan_error = true;
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
@@ -243,8 +217,12 @@ static void scan_dir(const char *dir, int depth)
             continue;
         }
         if (is_video(ent->d_name)) {
+            void *items = media_reserve(s_files, &s_file_capacity, s_file_count, sizeof(*s_files));
+            if (!items) { s_scan_full = true; break; }
+            s_files = items;
             snprintf(s_files[s_file_count].path, VIDEO_PATH_MAX, "%s", path);
-            s_files[s_file_count].size = (st.st_size > 0) ? (uint32_t)st.st_size : 0;
+            s_files[s_file_count].size = (uint32_t)st.st_size;
+            s_files[s_file_count].stamp = (uint32_t)st.st_mtime;
             s_file_count++;
         }
     }
@@ -253,10 +231,12 @@ static void scan_dir(const char *dir, int depth)
 
 int video_player_scan(void)
 {
+    s_scan_full = s_scan_error = false;
     s_file_count = 0;
     scan_dir(MOUNT_POINT, 0);
     s_file_count = group_video_parts(s_files, s_file_count);
     ESP_LOGI(TAG, "扫描完成: %d 个视频", s_file_count);
+    if (video_player_scan_incomplete()) ESP_LOGW(TAG, "Incomplete media index: %d entries", s_file_count);
     return s_file_count;
 }
 
@@ -291,9 +271,6 @@ static bool video_ensure_frame_buffers(void)
 
 void video_player_init(void)
 {
-    if (!s_files) {
-        s_files = ps_malloc(sizeof(video_file_t) * VIDEO_MAX_FILES);
-    }
     s_fb_mtx = xSemaphoreCreateMutex();
     /* 帧缓冲按需分配：第一次播放视频时才申请，离开视频页后释放 */
     esp_extractor_register_default();
@@ -2632,7 +2609,7 @@ static bool avi_find_next_movi(avi_io_t *io, uint32_t pos, uint32_t *out_start, 
 }
 
 // Immutable until the worker exits, even if the media list is rescanned.
-static uint32_t s_part_start[VIDEO_MAX_FILES + 1];
+static uint32_t s_part_start[1000];  // _part001 through _part999
 static unsigned s_part_count;
 
 // The AVI main header truncates 30 fps to 33333 us. Use the stream
@@ -2644,13 +2621,6 @@ static uint64_t avi_duration_us(const avi_t *avi)
         if (ticks <= UINT64_MAX / 1000000) return ticks * 1000000 / avi->video_rate;
     }
     return (uint64_t)avi->total_frames * (avi->frame_us ? avi->frame_us : 33333);
-}
-
-static unsigned avi_part_at(uint32_t ms)
-{
-    unsigned i = 0;
-    while (i + 1 < s_part_count && ms >= s_part_start[i+1]) ++i;
-    return i;
 }
 
 static uint32_t avi_local_audio_ms(uint32_t base)
@@ -3021,7 +2991,7 @@ static void video_worker(void *arg)
 {
     (void)arg;
     char path[VIDEO_PATH_MAX];
-    unsigned first = avi_part_at(s_seek_ms);
+    unsigned first = avi_part_at(s_seek_ms, s_part_start, s_part_count);
     if (!s_stop) music_player_begin_stream();
     if (s_paused) music_player_set_pause(true);
     for (unsigned i = first; i < s_part_count && !s_stop; ++i) {
@@ -3182,6 +3152,11 @@ static esp_err_t video_player_start(const char *path, uint32_t max_height, video
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+esp_err_t video_player_play_from(const char *path, uint32_t max_height, video_info_t *info, uint32_t ms)
+{
+    return video_player_start(path, max_height, info, ms);
 }
 
 esp_err_t video_player_play(const char *path, uint32_t max_height, video_info_t *info)

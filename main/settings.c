@@ -41,6 +41,8 @@
 #include "theme_ui.h"
 #include "home.h"
 #include "appcfg.h"
+#include "music_ui.h"
+#include "video_ui.h"
 #include "filemgr.h"
 #include "music_bt.h"
 #include "music_player.h"
@@ -1059,10 +1061,13 @@ static void system_action_cb(lv_event_t *e)
     case THEME_HOME_ACTION_ABOUT: home_show_about(); break;
     case THEME_HOME_ACTION_RESCAN: {
         int count = filemgr_rescan();
+        int songs = music_ui_rescan();
+        int videos = video_ui_rescan();
         lv_obj_t *label = theme_button_label(lv_event_get_target(e));
         if (label) {
             if (count < 0) lv_label_set_text(label, "扫描失败");
-            else lv_label_set_text_fmt(label, "已扫描 %d 项", count);
+            else if (songs < 0 || videos < 0) lv_label_set_text(label, "部分未扫描");
+            else lv_label_set_text_fmt(label, "音乐%d 视频%d", songs, videos);
         }
         break;
     }

@@ -12,6 +12,7 @@
 #include "lvgl.h"
 
 #include "music_ui.h"
+#include "media_rows.h"
 #include "video_ui.h"
 #include "music_player.h"
 #include "music_meta.h"
@@ -620,30 +621,22 @@ static void playlist_close_cb(lv_event_t *e)
     }
 }
 
+static media_rows_t s_rows;
+static lv_obj_t *s_playlist_title;
+
+static void bind_song(lv_obj_t *label, int i)
+{
+    const char *path = s_files[i].path;
+    const char *name = strrchr(path, '/');
+    lv_label_set_text(label, name ? name+1 : path);
+}
+
 static void playlist_rebuild(void)
 {
-    if (!s_pl_list) {
-        return;
-    }
-    lv_obj_clean(s_pl_list);
-    for (int i = 0; i < s_file_cnt; i++) {
-        const char *p = s_files[i].path;
-        const char *nm = strrchr(p, '/');
-        nm = nm ? nm + 1 : p;
-        lv_obj_t *row = lv_btn_create(s_pl_list);
-        lv_obj_set_size(row, 440, 54);
-        lv_obj_set_style_bg_color(row, C_BTN, 0);
-        lv_obj_set_style_radius(row, 10, 0);
-        lv_obj_t *l = lv_label_create(row);
-        lv_label_set_text(l, nm);
-        lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(l, 410);
-        lv_obj_set_style_text_color(l, C_TEXT, 0);
-        lv_obj_align(l, LV_ALIGN_LEFT_MID, 8, 0);
-        lv_obj_set_user_data(row, (void *)(intptr_t)i);
-        lv_obj_add_event_cb(row, playlist_row_cb, LV_EVENT_CLICKED, NULL);
-    }
-    set_cjk(s_pl_list);
+    if (!s_pl_list) return;
+    lv_label_set_text_fmt(s_playlist_title, "播放列表 %d%s", s_file_cnt,
+                          music_player_scan_incomplete() ? " (部分)" : "");
+    media_rows_refresh(&s_rows, s_file_cnt, true);
 }
 
 static void show_track_meta(int idx)
@@ -1414,7 +1407,7 @@ static void music_tick(lv_timer_t *t)
         return;
     }
     uint32_t pos = music_player_position_ms();
-    if (pos > s_last_saved_pos + 5000 || pos < s_last_saved_pos) {
+    if (pos > s_last_saved_pos + 15000 || pos < s_last_saved_pos) {
         save_position_now();
     }
     if (!s_visible) {
@@ -1471,6 +1464,7 @@ static void build_playlist_page(void)
     lv_obj_clear_flag(s_pl_page, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *title = lv_label_create(s_pl_page);
+    s_playlist_title = title;
     lv_label_set_text(title, "播放列表");
     lv_obj_set_style_text_color(title, C_ACCENT, 0);
     lv_obj_align(title, LV_ALIGN_TOP_LEFT, 10, 8);
@@ -1485,8 +1479,7 @@ static void build_playlist_page(void)
     lv_obj_set_style_bg_color(s_pl_list, C_BG, 0);
     lv_obj_set_style_border_width(s_pl_list, 0, 0);
     lv_obj_set_style_pad_all(s_pl_list, 4, 0);
-    lv_obj_set_flex_flow(s_pl_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_pl_list, 6, 0);
+    media_rows_init(&s_rows, s_pl_list, bind_song, playlist_row_cb, NULL, C_BTN, C_ACCENT, C_TEXT, &cjk_font_24);
 
     set_cjk(s_pl_page);
     lv_obj_add_flag(s_pl_page, LV_OBJ_FLAG_HIDDEN);
@@ -2091,6 +2084,32 @@ void music_ui_init(void)
     s_timer = lv_timer_create(music_tick, 500, NULL);
     s_inited = true;
     ESP_LOGI(TAG, "音乐界面已创建，共 %d 首歌 (音量 %d%%，循环 %d)", s_file_cnt, music_player_get_volume(), s_loop_mode);
+}
+
+int music_ui_rescan(void)
+{
+    if (!s_inited) return -1;
+    char current[MUSIC_PATH_MAX] = {0};
+    if (s_cur >= 0 && s_cur < s_file_cnt)
+        snprintf(current, sizeof(current), "%s", s_files[s_cur].path);
+    music_player_scan();
+    s_files = music_player_files(&s_file_cnt);
+    s_cur = find_file_index(current);
+    if (s_cur < 0) {
+        if (s_active) music_player_stop();
+        s_active = s_have_resume = false;
+        s_resume_ms = 0;
+        if (current[0]) {
+            cover_clear();
+            lyrics_clear();
+            music_meta_free(&s_meta);
+            lv_label_set_text(s_title, "");
+            lv_slider_set_value(s_bar, 0, LV_ANIM_OFF);
+        }
+    }
+    playlist_rebuild();
+    lv_obj_scroll_to_y(s_pl_list, 0, LV_ANIM_OFF);
+    return music_player_scan_incomplete() ? -1 : s_file_cnt;
 }
 
 void music_ui_show(void)

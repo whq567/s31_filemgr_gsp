@@ -345,6 +345,12 @@ static const co5300_lcd_init_cmd_t lcd_init_cmds[] = {
     {0x58, (uint8_t []){0x07}, 1, 10},
 };
 
+static void config_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    appcfg_poll();
+}
+
 void app_main(void)
 {
     esp_reset_reason_t reset_reason = esp_reset_reason();
@@ -564,6 +570,7 @@ void app_main(void)
 
         filemgr_init();         /* 文件管理器界面（应用；内部挂载 TF 卡） */
         appcfg_init();          /* 读取 /sdcard/config/settings.txt */
+        lv_timer_create(config_tick, 1000, NULL);
         app_set_brightness(appcfg_get_int("brightness", 80));
         music_player_set_volume(appcfg_get_int("volume", 100));
         ESP_LOGI(TAG, "亮度配置: %d%%", app_get_brightness());

@@ -10,6 +10,7 @@ extern "C" {
 
 /** 创建视频页（需在 LVGL 上下文、持有锁时调用） */
 void video_ui_init(void);
+int video_ui_rescan(void);
 
 /** 显示视频页 */
 void video_ui_show(void);
