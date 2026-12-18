@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
+#include "app_resource.h"
 #include <stdatomic.h>
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -1432,7 +1433,7 @@ static bool mp4_to_annexb(const uint8_t *in, size_t inlen, int nalsz,
 
 static bool mp4_probe(const char *path, uint32_t max_h, video_info_t *out, char *err, size_t errlen)
 {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         snprintf(err, errlen, "无法打开文件");
         return false;
@@ -1906,7 +1907,7 @@ static volatile bool s_audio_go = true;       /* 允许音频任务开始推送 
 static void mp4_audio_task(void *arg)
 {
     (void)arg;
-    FILE *fp = fopen(s_play_path, "rb");
+    FILE *fp = resource_open(s_play_path);
     if (!fp) {
         goto out;
     }
@@ -2083,7 +2084,7 @@ static void mp4_worker(void *arg)
     esp_log_level_t old_l2cap_level = esp_log_level_get("BT_L2CAP");
     esp_log_level_set("BT_L2CAP", ESP_LOG_NONE);
 
-    FILE *fp = fopen(s_play_path, "rb");
+    FILE *fp = resource_open(s_play_path);
     if (!fp) {
         snprintf(s_err, sizeof(s_err), "无法打开文件");
         goto done;

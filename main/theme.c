@@ -22,7 +22,7 @@
 
 static const char *TAG = "theme";
 
-extern const char _binary_theme_json_start[];
+#include "app_resource.h"
 
 #define THEME_MAX_DEPTH       32
 #define THEME_MAX_JSON_BYTES  (2 * 1024 * 1024)
@@ -1382,7 +1382,7 @@ static void menu_read_style(theme_menu_element_t *item, jnode_t *node)
 /* 单一默认布局来源。即使 TF 卡主题早于 v6，也能构造四个菜单。 */
 static void menu_defaults(void)
 {
-    jnode_t *root = jparse(_binary_theme_json_start);
+    jnode_t *root = jparse(resource_builtin("theme.json"));
     jnode_t *pages = jget(root, "pages");
     for (int i = 0; i < MENU_COUNT; ++i) {
         jnode_t *els = jget(jget(pages, menu_keys[i]), "elements");
@@ -1551,36 +1551,7 @@ done:
 
 static char *read_text_file(const char *path)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        return NULL;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    long sz = ftell(f);
-    if (sz <= 0 || sz > THEME_MAX_JSON_BYTES) {
-        fclose(f);
-        return NULL;
-    }
-    if (fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-    size_t n = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[n] = 0;
-    if (n != (size_t)sz) {
-        free(buf);
-        return NULL;
-    }
-    return buf;
+    return (char *)resource_read(path, THEME_MAX_JSON_BYTES, true, NULL);
 }
 
 static theme_music_t s_theme;
@@ -1628,7 +1599,7 @@ void theme_init(void)
 
     set_defaults(&tmp);
     ESP_LOGI(TAG, "Trying embedded theme JSON");
-    if (load_from_text(_binary_theme_json_start, "embedded", &tmp, 7)) {
+    if (load_from_text(resource_builtin("theme.json"), "embedded", &tmp, 7)) {
         s_theme = tmp;
         ESP_LOGI(TAG, "Theme loaded from embedded default, btn=%dx%d, bg=%u bytes, home=%dx%d",
                  s_theme.btn_size, s_theme.btn_gap,

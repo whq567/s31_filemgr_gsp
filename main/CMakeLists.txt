@@ -6,7 +6,7 @@ idf_component_register(SRCS "main.c" "filemgr.c" "settings.c" "home.c" "music_pl
                              esp_wifi esp_netif esp_event nvs_flash bt esp_audio_codec
                     PRIV_REQUIRES driver esp_driver_i2s esp_http_client esp-sr espressif__cjson esp_app_format)
 
-target_sources(${COMPONENT_LIB} PRIVATE prompt_store.c sys_diag.c)
+target_sources(${COMPONENT_LIB} PRIVATE prompt_store.c sys_diag.c app_router.c apps.c app_resource.c)
 foreach(prompt feed pat rest)
     configure_file("pet_prompts/${prompt}.pcm"
                    "${CMAKE_BINARY_DIR}/tf-pack/config/pet_prompts/${prompt}.pcm" COPYONLY)

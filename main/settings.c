@@ -27,6 +27,7 @@
 #include "esp_event.h"
 #include "nvs_flash.h"
 #include "sys_diag.h"
+#include "app_router.h"
 #include "nvs.h"
 #include "esp_check.h"
 #include <stdatomic.h>
@@ -1429,9 +1430,9 @@ static void system_close_cb(lv_event_t *e)
 static void system_action_cb(lv_event_t *e)
 {
     switch ((theme_home_action_t)(intptr_t)lv_event_get_user_data(e)) {
-    case THEME_HOME_ACTION_WIFI: settings_open_wifi(); break;
-    case THEME_HOME_ACTION_BLUETOOTH: settings_open_bt(); break;
-    case THEME_HOME_ACTION_ABOUT: home_show_about(); break;
+    case THEME_HOME_ACTION_WIFI: app_open(APP_WIFI); break;
+    case THEME_HOME_ACTION_BLUETOOTH: app_open(APP_BT); break;
+    case THEME_HOME_ACTION_ABOUT: app_open(APP_ABOUT); break;
     case THEME_HOME_ACTION_RESCAN: {
         int count = filemgr_rescan();
         int songs = music_ui_rescan();
@@ -1444,7 +1445,7 @@ static void system_action_cb(lv_event_t *e)
         }
         break;
     }
-    case THEME_HOME_ACTION_SETTINGS: quick_panel_show(); break;
+    case THEME_HOME_ACTION_SETTINGS: app_open(APP_QUICK); break;
     default: break;
     }
 }
@@ -1541,7 +1542,7 @@ static void pull_timer_cb(lv_timer_t *t)
     if (pressed && s_track && (p.y - s_start_y) > PULL_DIST) {
         ESP_LOGI(TAG, "下拉触发 y=%d", (int)p.y);
         s_track = false;
-        quick_panel_show();
+        app_open(APP_QUICK);
     }
     if (pressed && s_track_up && (s_start_y - p.y) > PULLUP_DIST) {
         ESP_LOGI(TAG, "上拉触发 y=%d", (int)p.y);

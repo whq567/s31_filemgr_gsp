@@ -20,6 +20,7 @@
 #include "theme_ui.h"
 #include "music_bt.h"
 #include "bt_pause.h"
+#include "app_router.h"
 static bt_pause_t s_bt_pause;
 #include "settings.h"
 #include "home.h"
@@ -817,14 +818,13 @@ static void list_cb(lv_event_t *e)
 static void bt_cb(lv_event_t *e)
 {
     (void)e;
-    settings_open_bt_audio();
+    app_open(APP_BT_AUDIO);
 }
 
 static void home_cb(lv_event_t *e)
 {
     (void)e;
-    music_ui_hide();
-    home_show();
+    app_open(APP_HOME);
 }
 
 /* ---------------- 定时刷新 ---------------- */
@@ -1564,7 +1564,7 @@ static void set_bt_cb(lv_event_t *e)
     if (s_set_page) {
         lv_obj_add_flag(s_set_page, LV_OBJ_FLAG_HIDDEN);
     }
-    settings_open_bt_audio();
+    app_open(APP_BT_AUDIO);
 }
 
 static void build_settings_page(void)

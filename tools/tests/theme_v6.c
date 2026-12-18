@@ -1,6 +1,7 @@
 /* Host integration test. Compile with -Itools/tests/host -Ibuild after editor_v6.mjs. */
 #include <assert.h>
 #include "../../main/theme.c"
+bool diag_safe(void) { return false; }
 const char _binary_theme_json_start[] = {
 #include "theme_bytes.inc"
 0};
@@ -121,7 +122,9 @@ int main(int argc, char **argv)
     assert(theme_menu_get(MENU_VIDEO)->count == 15);
     assert(theme_menu_get(MENU_QUICK)->count == 11);
     assert(theme_menu_get(MENU_SETTINGS)->count == 8);
-    char *data = read_text_file(argv[1]);
+    char path[512];
+    snprintf(path, sizeof(path), "tf:/%s", argv[1]);
+    char *data = read_text_file(path);
     assert(data);
     set_defaults(&s_theme);
     assert(load_from_text(data, argv[1], &s_theme, 0));

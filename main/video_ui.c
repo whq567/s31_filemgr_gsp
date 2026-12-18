@@ -18,6 +18,7 @@
 #include "perf_monitor.h"
 #include "music_bt.h"
 #include "bt_pause.h"
+#include "app_router.h"
 #include "sys_diag.h"
 static bt_pause_t s_bt_pause;
 #include "music_player.h"
@@ -238,6 +239,7 @@ static void video_bg_clear_images(void)
     for (int i = 0; i < 3; i++) {
         if (imgs[i]) {
             lv_obj_add_flag(imgs[i], LV_OBJ_FLAG_HIDDEN);
+            if (lv_img_get_src(imgs[i])) lv_img_set_src(imgs[i], NULL);
         }
     }
 }
@@ -879,8 +881,7 @@ static void list_cb(lv_event_t *e)
 static void home_cb(lv_event_t *e)
 {
     (void)e;
-    video_ui_hide();
-    home_show();
+    app_open(APP_HOME);
 }
 
 /* ---------------- 定时刷新 ---------------- */
@@ -1153,7 +1154,7 @@ static void set_bt_cb(lv_event_t *e)
     if (s_set_page) {
         lv_obj_add_flag(s_set_page, LV_OBJ_FLAG_HIDDEN);
     }
-    settings_open_bt_audio();
+    app_open(APP_BT_AUDIO);
 }
 
 static void build_settings_page(void)
@@ -1477,8 +1478,8 @@ static void video_custom_event_cb(lv_event_t *e)
     case THEME_ACTION_VIDEO_FIT:       apply_fit_mode(!s_stretch); break;
     case THEME_ACTION_VIDEO_RES:       cycle_resolution();       break;
     case THEME_ACTION_LOOP_CYCLE:      apply_loop_mode(!s_loop_on); break;
-    case THEME_ACTION_VOLUME:          settings_open_panel();    break;
-    case THEME_ACTION_BLUETOOTH:       settings_open_bt_audio(); break;
+    case THEME_ACTION_VOLUME:          app_open(APP_QUICK);    break;
+    case THEME_ACTION_BLUETOOTH:       app_open(APP_BT_AUDIO); break;
     case THEME_ACTION_PREV:            prev_cb(NULL);            break;
     case THEME_ACTION_PLAY_PAUSE:      play_cb(NULL);            break;
     case THEME_ACTION_NEXT:            next_cb(NULL);            break;
@@ -1851,7 +1852,6 @@ void video_ui_init(void)
     s_files = video_player_files(&s_file_cnt);
     build_page();
     video_apply_theme();
-    video_bg_load();
     s_timer = lv_timer_create(video_tick, 30, NULL);
     s_ctrl_timer = lv_timer_create(ctrl_timer_cb, 50, NULL);
     /* 视频页初始隐藏，且切走后视频会停止，定时器无需后台运行 */
@@ -1942,6 +1942,14 @@ void video_ui_hide(void)
     }
     /* 等解码任务停止后释放三块视频帧缓冲，切到音乐等其他应用时不常驻 */
     video_player_release_frame_buffers();
+    video_bg_clear_images();
+    if (s_video_bg_buf) {
+        lv_img_cache_invalidate_src(&s_video_bg_dsc);
+        music_cover_free(s_video_bg_buf);
+        s_video_bg_buf = NULL;
+        s_video_bg_dsc = (lv_img_dsc_t){0};
+    }
+    s_video_bg_loaded = false;
 }
 
 void video_ui_stop_playback(void)

@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
+#include "app_resource.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 
@@ -297,7 +298,7 @@ int music_player_scan(void)
 /* ---------------- MP3 时长估算 ---------------- */
 static uint32_t mp3_estimate_duration_ms(const char *path)
 {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         return 0;
     }
@@ -394,7 +395,7 @@ static uint32_t mp3_seek_offset(const char *path, uint32_t target_ms, uint32_t d
     if (dur_ms == 0) {
         return 0;
     }
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         return 0;
     }
@@ -496,7 +497,7 @@ static bool wav_seek_offset(const char *path, uint32_t target_ms, uint32_t dur_m
     if (dur_ms == 0) {
         return false;
     }
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         return false;
     }
@@ -613,7 +614,7 @@ static void worker_task(void *arg)
         if (s_play_path[0] == 0) {
             continue;
         }
-        FILE *fp = fopen(s_play_path, "rb");
+        FILE *fp = resource_open(s_play_path);
         if (!fp) {
             ESP_LOGE(TAG, "打开失败: %s", s_play_path);
             s_decode_done = true;
@@ -828,7 +829,7 @@ static esp_err_t music_player_start(const char *path, uint32_t start_ms, bool fi
     uint32_t dur = 0;
     uint32_t start_offset = 0;
     if (format == MUSIC_FMT_FLAC) {
-        FILE *fp = fopen(path, "rb");
+        FILE *fp = resource_open(path);
         if (!fp) return ESP_ERR_NOT_FOUND;
         bool valid = flac_stream_info(fp, &dur, &start_offset);
         fclose(fp);

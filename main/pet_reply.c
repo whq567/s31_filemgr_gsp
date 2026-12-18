@@ -20,7 +20,7 @@
 #define MAX_FRAMES (OUT_RATE * 12)
 #define GATEWAY_CONFIG "/sdcard/config/pet_gateway.txt"
 
-#include "prompt_store.h"
+#include "app_resource.h"
 #include "sys_diag.h"
 static const char *const prompts[] = {
     "谢谢投喂，我吃饱啦。",
@@ -28,10 +28,6 @@ static const char *const prompts[] = {
     "被摸摸头，好开心呀。",
 };
 
-static void *prompt_alloc(size_t bytes)
-{
-    return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-}
 
 static portMUX_TYPE audio_lock = portMUX_INITIALIZER_UNLOCKED;
 static unsigned audio_context;
@@ -226,7 +222,7 @@ bool pet_reply_say(const char *text, int fallback, unsigned generation)
     if (fallback >= 0 && fallback < sizeof(prompts) / sizeof(prompts[0]) &&
         !strcmp(text, prompts[fallback])) {
         size_t bytes = 0;
-        uint8_t *data = prompt_load("/sdcard/config/pet_prompts", fallback, &bytes, prompt_alloc);
+        uint8_t *data = resource_prompt(fallback, &bytes);
         if (data) return publish(data, bytes, data, generation);
         diag_event(DIAG_PROMPT_FALLBACK, fallback);
     }
@@ -241,7 +237,7 @@ bool pet_reply_say(const char *text, int fallback, unsigned generation)
 
 static bool gateway_config(char *url, char *token)
 {
-    FILE *file = fopen(GATEWAY_CONFIG, "r");
+    FILE *file = resource_open(GATEWAY_CONFIG);
     if (!file) return false;
     bool valid = true;
     char line[192];

@@ -35,6 +35,7 @@ void example_lvgl_unlock(void);
 #include "music_player.h"
 #include "sys_diag.h"
 #include "pet_reply.h"
+#include "apps.h"
 
 #include "lvgl.h"
 #include "lv_demos.h"
@@ -587,6 +588,7 @@ void app_main(void)
         settings_init();        /* 下拉设置面板 */
         music_ui_init();        /* 音乐播放器界面 */
         video_ui_init();        /* 视频播放器界面 */
+        ESP_ERROR_CHECK(apps_start() ? ESP_OK : ESP_ERR_INVALID_STATE);
     
     
     

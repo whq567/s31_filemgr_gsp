@@ -21,7 +21,7 @@
 #include "home.h"
 #include "perf_monitor.h"
 #include "sys_diag.h"
-#include "pet.h"
+#include "app_router.h"
 #include "filemgr.h"
 #include "settings.h"
 #include "music_ui.h"
@@ -153,35 +153,31 @@ static void tile_action_cb(lv_event_t *e)
     theme_home_action_t action = (theme_home_action_t)(intptr_t)lv_event_get_user_data(e);
     switch (action) {
     case THEME_HOME_ACTION_FILEMGR:
-        home_hide();
-        filemgr_show();
+        app_open(APP_FILES);
         break;
     case THEME_HOME_ACTION_MUSIC:
-        home_hide();
-        music_ui_show();
+        app_open(APP_MUSIC);
         break;
     case THEME_HOME_ACTION_VIDEO:
-        home_hide();
-        video_ui_show();
+        app_open(APP_VIDEO);
         break;
     case THEME_HOME_ACTION_SETTINGS:
-        settings_open_system();
+        app_open(APP_SETTINGS);
         break;
     case THEME_HOME_ACTION_WIFI:
-        settings_open_wifi();
+        app_open(APP_WIFI);
         break;
     case THEME_HOME_ACTION_BLUETOOTH:
-        settings_open_bt();
+        app_open(APP_BT);
         break;
     case THEME_HOME_ACTION_RESCAN:
-        home_hide();
-        filemgr_show();
+        if (!app_open(APP_FILES)) break;
         filemgr_rescan();
         music_ui_rescan();
         video_ui_rescan();
         break;
     case THEME_HOME_ACTION_ABOUT:
-        home_show_about();
+        app_open(APP_ABOUT);
         break;
     default:
         break;
@@ -391,7 +387,7 @@ static void build_page_dots(void)
 static void open_pet_cb(lv_event_t *event)
 {
     (void)event;
-    pet_open();
+    if (!app_open(APP_PET)) ESP_LOGW(TAG, "桌宠启动失败");
 }
 
 void home_init(void)
@@ -468,7 +464,6 @@ void home_init(void)
 
     /* 初始显示桌面，文件管理器隐藏 */
     filemgr_hide();
-    pet_init();
     ESP_LOGI(TAG, "桌面已创建: %d 页, %d 磁贴", s_page_count, home ? home->tile_count : 0);
 }
 
@@ -479,7 +474,6 @@ void home_show(void)
         lv_obj_move_foreground(s_home);
         stat_timer_cb(NULL);   /* 回到桌面立即刷新一次状态栏 */
     }
-    filemgr_hide();
 }
 
 void home_hide(void)
