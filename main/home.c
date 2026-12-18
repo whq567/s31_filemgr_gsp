@@ -19,6 +19,7 @@
 
 #include "lvgl.h"
 #include "home.h"
+#include "perf_monitor.h"
 #include "pet.h"
 #include "filemgr.h"
 #include "settings.h"
@@ -104,12 +105,12 @@ void home_show_about(void)
     int64_t up = esp_timer_get_time() / 1000000;
     char buf[512];
     snprintf(buf, sizeof(buf),
-             "S31 文件管理器 / 桌面\n\n"
+             "S31 文件管理器 / 桌面\n"
              "芯片: ESP32-S31\n"
              "ESP-IDF: v6.1.1\n"
              "内部 RAM 剩余: %u KB\n"
              "PSRAM 剩余: %.1f MB\n"
-             "开机时间: %02d:%02d:%02d\n\n"
+             "开机时间: %02d:%02d:%02d\n"
              "文件管理: 浏览 / 新建 / 重命名 / 移动 / 删除\n"
              "预览: 文本分页、BMP/PNG、JPEG（含缩放）\n"
              "设置: 亮度、Wi-Fi、蓝牙、存储重扫",
@@ -122,12 +123,21 @@ void home_show_about(void)
     lv_obj_set_style_text_color(l, C_TEXT, 0);
     lv_obj_set_width(l, 420);
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(l, 333);
     lv_obj_align(l, LV_ALIGN_TOP_LEFT, 4, 40);
 
     lv_obj_t *close = lv_btn_create(m);
     lv_obj_set_size(close, 120, 50);
     lv_obj_set_style_bg_color(close, lv_color_hex(0x21262d), 0);
-    lv_obj_align(close, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_align(close, LV_ALIGN_BOTTOM_RIGHT, -34, 0);
+    lv_obj_t *perf = lv_btn_create(m);
+    lv_obj_set_size(perf, 190, 50);
+    lv_obj_align(perf, LV_ALIGN_BOTTOM_LEFT, 34, 0);
+    lv_obj_set_style_bg_color(perf, lv_color_hex(0x17685B), 0);
+    lv_obj_add_event_cb(perf, perf_show, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *pl = lv_label_create(perf);
+    lv_label_set_text(pl, "性能监视器");
+    lv_obj_center(pl);
     lv_obj_t *cl = lv_label_create(close);
     lv_label_set_text(cl, "关闭");
     lv_obj_center(cl);

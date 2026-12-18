@@ -15,7 +15,10 @@
 #include "video_history.h"
 #include "video_player.h"
 #include "video_lcd.h"
+#include "perf_monitor.h"
 #include "music_bt.h"
+#include "bt_pause.h"
+static bt_pause_t s_bt_pause;
 #include "music_player.h"
 #include "music_ui.h"
 #include "settings.h"
@@ -570,6 +573,7 @@ static void start_movie(int idx, bool restart)
     if (restart) store_position(idx, 0, 0);
     s_checkpoint_tick = lv_tick_get();
     s_playing = true;
+    s_bt_pause = (bt_pause_t){.up = music_bt_connected()};
     lv_obj_add_flag(s_img, LV_OBJ_FLAG_HIDDEN);
 
     char nm[VIDEO_PATH_MAX];
@@ -604,6 +608,7 @@ static void play_cb(lv_event_t *e)
         video_ui_play_index(s_cur);
         return;
     }
+    s_bt_pause.held = false;
     video_player_set_pause(!video_player_is_paused());
     if (video_player_is_paused()) checkpoint();
 }
@@ -681,6 +686,14 @@ static void ctrl_show(void)
 static void ctrl_timer_cb(lv_timer_t *t)
 {
     (void)t;
+    if (!s_dragging) {
+        int action = bt_pause_step(&s_bt_pause, music_bt_connected(), music_bt_connecting(),
+            s_playing && !video_player_finished(), video_player_is_paused(), lv_tick_get());
+        if (action != BT_KEEP) {
+            video_player_set_pause(action == BT_PAUSE);
+            if (action == BT_PAUSE) checkpoint();
+        }
+    }
     uint32_t now = lv_tick_get();
     if (s_ctrl_show_at && (int32_t)(now - s_ctrl_show_at) >= 0) {
         s_ctrl_show_at = 0;
@@ -883,6 +896,7 @@ static void seek_bar_cb(lv_event_t *e)
     uint32_t ms = (uint32_t)((uint64_t)val * dur / 1000);
     if (code == LV_EVENT_PRESSED) {
         s_dragging = true;
+        s_bt_pause.held = false;
         s_ignore_release = false;
         if (s_cur >= 0 && !video_player_finished()) {
             s_drag_resume = !video_player_is_paused();
@@ -1021,6 +1035,7 @@ static void video_tick(lv_timer_t *t)
     const uint8_t *data = NULL;
     uint32_t w = 0, h = 0, seq = 0;
     if (video_player_poll_frame(&data, &w, &h, &seq)) {
+        perf_ui_frame();
         if (lv_tick_elaps(s_info_tick) >= 1500 && !lv_obj_has_flag(s_info_lbl, LV_OBJ_FLAG_HIDDEN))
             lv_obj_add_flag(s_info_lbl, LV_OBJ_FLAG_HIDDEN);
         static uint32_t last_tick, frames, first_seq, direct, last_dma, max_gap;
@@ -1064,6 +1079,7 @@ static void video_tick(lv_timer_t *t)
             if (last_dma && now-last_dma > max_gap) max_gap = now-last_dma;
             last_dma = now;
             ++direct;
+            perf_dma_frame();
         } else {
             lv_obj_invalidate(s_img);
         }

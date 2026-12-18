@@ -19,6 +19,8 @@
 #include "music_cover.h"
 #include "theme_ui.h"
 #include "music_bt.h"
+#include "bt_pause.h"
+static bt_pause_t s_bt_pause;
 #include "settings.h"
 #include "home.h"
 #include "appcfg.h"
@@ -684,6 +686,7 @@ static void music_play_index_from(int idx, uint32_t start_ms)
         return;
     }
     s_active = true;
+    s_bt_pause = (bt_pause_t){.up = music_bt_connected()};
     s_have_resume = false;
     show_track_meta(idx);
     if (s_meta.duration_ms > 0) {
@@ -796,6 +799,7 @@ static void play_cb(lv_event_t *e)
         }
         return;
     }
+    s_bt_pause.held = false;
     music_player_set_pause(!music_player_is_paused());
     update_play_label();
     if (music_player_is_paused()) {
@@ -838,6 +842,7 @@ static void seek_bar_cb(lv_event_t *e)
     uint32_t ms = (uint32_t)((uint64_t)val * dur / 1000);
     if (code == LV_EVENT_PRESSED) {
         s_dragging = true;
+        s_bt_pause.held = false;
         s_ignore_release = false;
         if (s_active) {
             s_drag_resume = !music_player_is_paused();
@@ -1379,6 +1384,14 @@ static void apply_music_theme(void)
 static void music_tick(lv_timer_t *t)
 {
     (void)t;
+    if (!s_dragging) {
+        int action = bt_pause_step(&s_bt_pause, music_bt_connected(), music_bt_connecting(),
+            s_active && !music_player_finished(), music_player_is_paused(), lv_tick_get());
+        if (action != BT_KEEP) {
+            music_player_set_pause(action == BT_PAUSE);
+            if (action == BT_PAUSE) save_position_now();
+        }
+    }
     /* 页面隐藏时只维持播放状态检测，绝不刷新不可见的 LVGL 对象 */
     if (s_visible) {
         update_bt_label();

@@ -6,6 +6,7 @@
  */
 
 #include "avi_prefetch.h"
+#include "perf_monitor.h"
 
 #include <stdatomic.h>
 
@@ -103,6 +104,7 @@ static void prefetch_worker(void *arg)
 
             UINT n = 0;
             FRESULT rc = f_read(p->fp, dst + got, want, &n);
+            perf_media_read(n);
             got += n;
             if (rc != FR_OK || n < want) {
                 failed = rc != FR_OK;

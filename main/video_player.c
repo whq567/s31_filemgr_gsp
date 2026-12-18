@@ -38,6 +38,7 @@
 #include "lvgl.h"
 
 #include "video_player.h"
+#include "perf_monitor.h"
 #include "media_index.h"
 #include "video_parts.h"
 #include "music_player.h"
@@ -328,7 +329,9 @@ static int avi_seek_abs(FIL *fp, uint64_t offset)
 static size_t avi_read(FIL *fp, void *dst, size_t size)
 {
     UINT n = 0;
-    return f_read(fp, dst, size, &n) == FR_OK ? n : 0;
+    if (f_read(fp, dst, size, &n) != FR_OK) return 0;
+    perf_media_read(n);
+    return n;
 }
 
 static void parse_strl(FIL *fp, uint32_t start, uint32_t end, avi_t *avi, int stream_idx)
@@ -1184,6 +1187,7 @@ static int m_ext_read(void *buffer, uint32_t size, void *ctx)
                 break;
             }
             size_t n = fread(io->cache, 1, blen, io->fp);
+            perf_media_read(n);
             if (n == 0) {
                 break;
             }
@@ -1971,7 +1975,7 @@ static void mp4_audio_task(void *arg)
     uint32_t dbg_af = 0;
 
     while (!s_stop && !s_mp4_audio_stop) {
-        if (!music_bt_connected()) {
+        if (s_paused || !music_bt_connected()) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
@@ -2279,7 +2283,9 @@ static void mp4_worker(void *arg)
                     esp_h264_dec_out_frame_t out = {0};
                     int64_t t_h0 = esp_timer_get_time();
                     esp_h264_err_t he = esp_h264_dec_process(hdec, &in, &out);
-                    t_h264 += esp_timer_get_time() - t_h0;
+                    uint32_t spent_us = esp_timer_get_time() - t_h0;
+                    t_h264 += spent_us;
+                    perf_decode(spent_us);
                     if (he != ESP_H264_ERR_OK) {
                         ESP_LOGW(TAG, "H.264 解码失败: %d", (int)he);
                         break;
@@ -2402,6 +2408,7 @@ static void mp4_worker(void *arg)
                         if (drop) {
                             dbg_drop++;
                             dbg_drop_total++;
+                            perf_drop();
                         }
                     }
                     }
@@ -2841,6 +2848,7 @@ static bool play_avi_part(const char *path, uint32_t base_ms, uint32_t seek_ms, 
                            esp_timer_get_time() - due > 2LL * frame_us;
             if (skipped_last || !sz) {
                 dropped++;
+                perf_drop();
                 if (!aio_skip(&ioi, sz + (sz & 1))) break;
                 pos += sz + (sz & 1);
                 ++frame_idx;
@@ -2907,7 +2915,9 @@ static bool play_avi_part(const char *path, uint32_t base_ms, uint32_t seek_ms, 
             uint32_t fw = 0, fh = 0;
             int64_t tv0 = esp_timer_get_time();
             bool vok = vdec_frame(&dec, dec.in_buf, sz, &fw, &fh);
-            t_vdec += esp_timer_get_time() - tv0;
+            uint32_t spent_us = esp_timer_get_time() - tv0;
+            t_vdec += spent_us;
+            perf_decode(spent_us);
             if (vok) {
                 int fb = pick_free_buffer();
                 if (fb >= 0) {
@@ -2964,6 +2974,7 @@ static bool play_avi_part(const char *path, uint32_t base_ms, uint32_t seek_ms, 
                     }
                 }
             } else {
+                perf_drop();
                 ESP_LOGW(TAG, "帧 %lu 解码失败", (unsigned long)frame_idx);
                 ++frame_idx;
             }

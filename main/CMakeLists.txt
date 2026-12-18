@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "filemgr.c" "settings.c" "home.c" "music_player.c" "music_meta.c" "music_cover.c" "music_bt.c" "music_ui.c" "music_icons.c" "avi_prefetch.c" "video_player.c" "video_ui.c" "appcfg.c" "cjk_font_24.c" "cjk_font_32.c" "theme.c" "theme_ui.c" "pet.c" "pet_care.c" "pet_gif.c" "pet_reply.c"
+idf_component_register(SRCS "main.c" "filemgr.c" "settings.c" "home.c" "music_player.c" "music_meta.c" "music_cover.c" "music_bt.c" "bt_link.c" "perf_monitor.c" "music_ui.c" "music_icons.c" "avi_prefetch.c" "video_player.c" "video_ui.c" "appcfg.c" "cjk_font_24.c" "cjk_font_32.c" "theme.c" "theme_ui.c" "pet.c" "pet_care.c" "pet_gif.c" "pet_reply.c"
                     INCLUDE_DIRS "."
                     EMBED_TXTFILES "theme.json"
                     EMBED_FILES "pet_prompts/feed.pcm" "pet_prompts/rest.pcm" "pet_prompts/pat.pcm"

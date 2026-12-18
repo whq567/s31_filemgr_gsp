@@ -21,6 +21,7 @@
 #include "esp_audio_dec_default.h"
 
 #include "music_player.h"
+#include "perf_monitor.h"
 #include "media_index.h"
 
 static const char *TAG = "music";
@@ -669,6 +670,7 @@ static void worker_task(void *arg)
                 while (rem > 0 && my_gen == s_cur_gen) {
                     uint32_t want = (rem < FILE_CHUNK) ? rem : FILE_CHUNK;
                     size_t hn = fread(inbuf, 1, want, fp);
+                    perf_media_read(hn);
                     if (hn == 0) {
                         break;
                     }
@@ -697,6 +699,7 @@ static void worker_task(void *arg)
         bool failed = false;
         while (!failed && my_gen == s_cur_gen) {
             size_t n = fread(inbuf, 1, FILE_CHUNK, fp);
+            perf_media_read(n);
             if (!n) break;
             bool eos = feof(fp);
             /* 当文件大小正好是读取块的整数倍，fread 尚未设置 EOF。 */
