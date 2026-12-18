@@ -374,6 +374,34 @@ static atomic_bool s_sta_stopped;
 static atomic_bool s_wifi_online, s_wifi_joining;
 static atomic_uint s_wifi_retry_at, s_wifi_attempt;
 #define WIFI_RETRY_BIT (1U << RADIO_COUNT)
+#define WIFI_RF_RESET_BIT (1U << (RADIO_COUNT + 1))
+#include "rf_policy.h"
+
+// Owned by radio_worker. Driver TX limits are in quarter dBm.
+static int8_t s_rf_restore;
+static bool s_rf_strong;
+static void wifi_rf_update(int rssi)
+{
+    bool reduce = rf_reduce(rssi, s_rf_restore != 0, &s_rf_strong);
+    if (reduce == (s_rf_restore != 0)) return;
+    int8_t before, after;
+    if (esp_wifi_get_max_tx_power(&before) != ESP_OK) return;
+    const int8_t low = 14 * 4;
+    if (reduce && before <= low) return;
+    // Respect an external change to the driver's power limit.
+    if (!reduce && before != low) {
+        s_rf_restore = 0;
+        return;
+    }
+    esp_err_t err = esp_wifi_set_max_tx_power(reduce ? low : s_rf_restore);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG,"RF power change failed: %s",esp_err_to_name(err));
+        return;
+    }
+    s_rf_restore = reduce ? before : 0;
+    if (esp_wifi_get_max_tx_power(&after) == ESP_OK)
+        ESP_LOGI(TAG,"RF power RSSI=%d cap %d -> %d quarter-dBm",rssi,before,after);
+}
 
 static uint32_t wifi_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
 
@@ -427,6 +455,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             wifi_set_status("已连接，等待 IP");
         } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
             s_wifi_online=s_wifi_joining=false;
+            xTaskNotify(s_radio_task,WIFI_RF_RESET_BIT,eSetBits);
             unsigned reason=((wifi_event_sta_disconnected_t *)data)->reason;
             ESP_LOGW(TAG,"STA down reason=%u",reason);
             if (reason==WIFI_REASON_AUTH_FAIL && s_wifi_attempt>=2) {
@@ -467,6 +496,7 @@ static esp_err_t wifi_power(bool on)
         s_wifi_retry_at=s_wifi_attempt=0;
         atomic_store(&s_sta_stopped, false);
         esp_wifi_scan_stop();
+        wifi_rf_update(0);
         // esp_wifi_stop disconnects the station. Avoid queueing a second disconnect.
         esp_err_t err = esp_wifi_stop();
         s_scan_done = false;
@@ -514,6 +544,7 @@ static esp_err_t wifi_power(bool on)
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi mode");
     s_wifi_retry_at=s_wifi_attempt=0;
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start");
+    wifi_rf_update(0);
     s_radio[RADIO_WIFI].on = true;
     if (s_have_wifi_cfg) {
         wifi_config_t wc = {0};
@@ -1782,7 +1813,16 @@ static void radio_worker(void *arg)
     (void)arg;
     uint32_t bits;
     for (;;) {
-        xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+        TickType_t wait = s_radio[RADIO_WIFI].on ? pdMS_TO_TICKS(5000) : portMAX_DELAY;
+        if (xTaskNotifyWait(0, UINT32_MAX, &bits, wait) != pdTRUE) {
+            wifi_ap_record_t ap;
+            bool valid = s_wifi_online && !s_wifi_joining &&
+                         esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+            wifi_rf_update(valid ? ap.rssi : 0);
+            continue;
+        }
+        if (s_radio[RADIO_WIFI].on && (bits & (WIFI_RF_RESET_BIT | WIFI_RETRY_BIT)))
+            wifi_rf_update(0);
         if ((bits&WIFI_RETRY_BIT) && !(bits&(1U<<RADIO_WIFI)) &&
             settings_wifi_ready() && !s_wifi_online && !s_wifi_joining && !s_wifi_retry_at) {
             if (s_scanning) wifi_retry_later();
