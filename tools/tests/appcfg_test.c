@@ -336,6 +336,10 @@ static void test_recovery(void)
     reset_cfg_dir();
     set_clock_ms(70000);
     appcfg_init();
+    CHECK(appcfg_get_int("pet_rec_sec", 0) == 15);
+    appcfg_set_int("pet_rec_sec", 61);
+    CHECK(appcfg_get_int("pet_rec_sec", 15) == 15);
+    appcfg_set_int("pet_rec_sec", 60);
     appcfg_set_int("brightness", 33);
     appcfg_flush();
     CHECK(file_contains(TEST_FILE, "brightness=33\n"));
@@ -348,6 +352,7 @@ static void test_recovery(void)
     set_clock_ms(71000);
     appcfg_init();
     CHECK(appcfg_get_int("brightness", 0) == 33);
+    CHECK(appcfg_get_int("pet_rec_sec", 0) == 60);
     CHECK(file_contains(TEST_FILE, "#APP_CFG v1\n"));
     CHECK(file_contains(TEST_FILE, "brightness=33\n"));
     CHECK(!file_exists(TEST_TMP));

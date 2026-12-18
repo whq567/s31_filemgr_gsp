@@ -245,6 +245,7 @@ class OnlineTurnTest(unittest.TestCase):
             worker.start()
             try:
                 self.assertEqual(post("bad session")[0], 400)
+                pcm = bytes(16000 * 2 * 60)
                 self.assertEqual(post("abcd1234"), (200, "你好阿明"))
                 self.assertEqual(post("abcd1234"), (200, "阿明"))
                 self.assertEqual(len(model.call_args.args[0]), 3)

@@ -63,7 +63,7 @@ static const char *TAG = "appcfg";
 #define CFG_RETRY_MIN_MS       2000
 #define CFG_RETRY_MAX_MS       30000
 
-#define KV_COUNT 11
+#define KV_COUNT 12
 
 typedef struct {
     const char *key;
@@ -75,6 +75,7 @@ typedef struct {
 static char s_val_brightness[16];
 static char s_auto_light[4];
 static char s_clock_idle[8];
+static char s_pet_rec[8];
 static char s_val_volume[16];
 static char s_val_music_loop[16];
 static char s_val_video_max_h[16];
@@ -96,10 +97,11 @@ static kv_t s_kv[KV_COUNT] = {
     {"video_history",  sizeof(s_val_video_history),  s_val_video_history},
     {"auto_light",     sizeof(s_auto_light),         s_auto_light},
     {"clock_idle",     sizeof(s_clock_idle),         s_clock_idle},
+    {"pet_rec_sec",    sizeof(s_pet_rec),            s_pet_rec},
 };
 
 static const char *const s_defaults[KV_COUNT] = {
-    "80", "100", "0", "480", "0", "0", "", "0", "", "0", "60",
+    "80", "100", "0", "480", "0", "0", "", "0", "", "0", "60", "15",
 };
 
 _Static_assert(sizeof(s_defaults) / sizeof(s_defaults[0]) == KV_COUNT,
@@ -914,7 +916,9 @@ int appcfg_get_int(const char *key, int def)
     errno = 0;
     long n = strtol(kv->val, &end, 10);
     if (errno || *end || n < 0 || n > INT_MAX) return def;
-    if (!strcmp(key, "clock_idle")) {
+    if (!strcmp(key, "pet_rec_sec")) {
+        if (n!=5 && n!=10 && n!=15 && n!=30 && n!=60) return def;
+    } else if (!strcmp(key, "clock_idle")) {
         if (n != 0 && n != 30 && n != 60 && n != 120 && n != 300) return def;
     } else if (!strcmp(key, "video_max_h")) {
         if (n != 240 && n != 360 && n != 480 && n != 720) return def;
