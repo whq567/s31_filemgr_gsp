@@ -687,6 +687,11 @@ static atomic_bool s_bt_searching;
 static esp_bd_addr_t s_selected_audio;
 static char s_selected_name[64];
 static bool s_selecting;
+// A switch is serialized with the radio power commands. Only the LVGL
+// task changes the selected address, and it is frozen while busy.
+static bool s_bt_switching;
+static bool s_bt_outbound_only;
+static bool s_bt_dialed;
 static portMUX_TYPE s_result_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_bd_addr_t s_result_address;
 static int s_result;
@@ -751,10 +756,12 @@ static void bt_copy_name(char *dst, size_t cap, const char *src)
 static bool bt_connect_start(const uint8_t *addr, const char *name)
 {
     if (!addr || !settings_bt_ready() || s_radio[RADIO_BT].busy) return false;
+    bool rebuild = s_bt_dialed || s_have_bt_cfg || music_bt_connected() ||
+                   music_bt_connecting() || music_bt_waiting();
     portENTER_CRITICAL(&s_result_lock);
     s_result = 0;
     portEXIT_CRITICAL(&s_result_lock);
-    if (!music_bt_connect(addr)) {
+    if (!rebuild && !music_bt_connect(addr)) {
         s_bt_retry_status = false;
         s_bt_retry_shown = -1;
         if (s_bt_stat_lbl) lv_label_set_text(s_bt_stat_lbl, "连接请求失败，请重试");
@@ -764,10 +771,19 @@ static bool bt_connect_start(const uint8_t *addr, const char *name)
     memcpy(s_selected_audio, addr, 6);
     bt_copy_name(s_selected_name, sizeof(s_selected_name), name);
     s_selecting = true;
+    s_bt_dialed = true;
     s_bt_disconnecting = false;
     s_bt_retry_status = true;
     s_bt_retry_shown = -1;
-    if (s_bt_stat_lbl) lv_label_set_text(s_bt_stat_lbl, "连接中（蓝牙音频）...");
+    if (rebuild) {
+        radio_t *r=&s_radio[RADIO_BT];
+        r->busy=true;
+        r->target=true;
+        r->remember=false;
+        s_bt_switching=true;
+        radio_refresh(RADIO_BT);
+        xTaskNotify(s_radio_task,1U<<RADIO_BT,eSetBits);
+    } else if (s_bt_stat_lbl) lv_label_set_text(s_bt_stat_lbl, "连接中（蓝牙音频）...");
     bt_sync_controls();
     return true;
 }
@@ -1118,7 +1134,7 @@ static esp_err_t bt_stop(void)
     return ESP_OK;
 }
 
-static esp_err_t bt_start(void)
+static esp_err_t bt_start(bool switching)
 {
     if (!s_spp_down) s_spp_down = xSemaphoreCreateBinary();
     if (!s_spp_down) return ESP_ERR_NO_MEM;
@@ -1132,13 +1148,24 @@ static esp_err_t bt_start(void)
     ESP_RETURN_ON_ERROR(esp_bluedroid_enable(), TAG, "host enable");
     ESP_RETURN_ON_ERROR(esp_bt_gap_register_callback(bt_gap_cb), TAG, "GAP");
     ESP_RETURN_ON_ERROR(esp_bt_gap_set_device_name("S31-FILEMGR"), TAG, "name");
-    ESP_RETURN_ON_ERROR(esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE), TAG, "scan mode");
+    ESP_RETURN_ON_ERROR(esp_bt_gap_set_scan_mode(
+        switching ? ESP_BT_NON_CONNECTABLE : ESP_BT_CONNECTABLE,
+        switching ? ESP_BT_NON_DISCOVERABLE : ESP_BT_GENERAL_DISCOVERABLE), TAG, "scan mode");
     esp_spp_cfg_t spp_cfg = {.mode = ESP_SPP_MODE_CB};
     ESP_RETURN_ON_ERROR(esp_spp_register_callback(bt_spp_cb), TAG, "SPP callback");
     ESP_RETURN_ON_ERROR(esp_spp_enhanced_init(&spp_cfg), TAG, "SPP init");
     s_spp_inited = true;
     if (!music_bt_init()) return ESP_FAIL;
     s_radio[RADIO_BT].on = true;
+    if (switching) {
+        // Never redial the saved device while switching. Clear results from
+        // the retired A2DP worker before submitting the new address.
+        portENTER_CRITICAL(&s_result_lock);
+        s_result=0;
+        portEXIT_CRITICAL(&s_result_lock);
+        ESP_LOGI(TAG,"BT switch: dialing selected peer");
+        return music_bt_connect(s_selected_audio) ? ESP_OK : ESP_FAIL;
+    }
     if (s_have_bt_cfg) {
         unsigned int b[6];
         if (sscanf(s_saved_bt_addr, "%x:%x:%x:%x:%x:%x",
@@ -1226,6 +1253,10 @@ static void bt_tick(void)
 
     bool connecting = music_bt_connecting();
     bool connected = music_bt_connected();
+    if (s_bt_outbound_only && (!s_selecting || connected || music_bt_waiting())) {
+        s_bt_outbound_only=false;
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,ESP_BT_GENERAL_DISCOVERABLE);
+    }
 
     /* 协议栈已进入连接流程时，若还在搜索则立即让路。 */
     if (s_bt_searching && connecting && !s_bt_scan_canceled) {
@@ -1254,6 +1285,7 @@ static void bt_tick(void)
         bt_copy_name(name, sizeof(name), s_bt_pending_name);
         s_bt_pending_connect = false;
         bt_connect_start(addr, name);
+        if (r->busy) return;
         connecting = music_bt_connecting();
         connected = music_bt_connected();
     }
@@ -1584,9 +1616,14 @@ bool settings_overlay_active(void)
 static void pull_timer_cb(lv_timer_t *t)
 {
     (void)t;
-    if (s_selecting) finish_audio_selection();
+    if (s_selecting && !s_radio[RADIO_BT].busy) finish_audio_selection();
     for (int i = 0; i < RADIO_COUNT; i++) {
         if (atomic_exchange(&s_radio[i].done, false)) {
+            if (i==RADIO_BT) {
+                s_bt_outbound_only=s_bt_switching && !s_radio[i].failed;
+                if (s_radio[i].failed) s_selecting=false;
+                s_bt_switching=false;
+            }
             s_radio[i].busy = false;
             radio_refresh(i);
         }
@@ -1650,7 +1687,8 @@ static void radio_refresh(int id)
     bool on = r->on;
     bool available = !r->busy && s_radio_task;
     bool failed = !r->busy && r->failed;
-    const char *progress = r->target ? "开启中..." : "关闭中...";
+    const char *progress = id==RADIO_BT && s_bt_switching ? "切换设备中..." :
+                           r->target ? "开启中..." : "关闭中...";
     const char *state = r->busy ? progress : failed ? (on ? "开!" : "关!") : on ? "开" : "关";
     if (id==RADIO_WIFI && on && !r->busy && !failed)
         state=s_wifi_online?"已连接":"未连接";
@@ -1757,7 +1795,15 @@ static void radio_worker(void *arg)
             if (i == RADIO_WIFI) {
                 err = wifi_power(r->target);
             } else {
-                err = r->target ? bt_start() : bt_stop();
+                if (s_bt_switching) {
+                    // Closing A2DP alone can leave ACL/AVRCP slots occupied
+                    // (HCI 0x09/0x0b). Rebuild BT only, retaining NVS bonds.
+                    ESP_LOGI(TAG,"BT switch: releasing previous links");
+                    err=bt_stop();
+                    if (err==ESP_OK && esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_INITED)
+                        err=esp_bt_controller_deinit();
+                    if (err==ESP_OK) err=bt_start(true);
+                } else err = r->target ? bt_start(false) : bt_stop();
                 if (err != ESP_OK) {
                     if (r->target) bt_stop();
                     r->on = esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED;
