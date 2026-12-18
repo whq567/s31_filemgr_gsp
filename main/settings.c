@@ -26,6 +26,7 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "nvs_flash.h"
+#include "sys_diag.h"
 #include "nvs.h"
 #include "esp_check.h"
 #include <stdatomic.h>
@@ -1698,23 +1699,20 @@ static void radio_init(void)
         return;
     }
     for (int i = 0; i < RADIO_COUNT; i++)
-        if (wanted[i]) radio_request(i, true, false);
+        if (!diag_safe() && wanted[i]) radio_request(i, true, false);
 }
 
 void settings_init(void)
 {
     /* Wi-Fi/蓝牙/PHY 校准都需要 NVS，开机先初始化 */
     esp_err_t nvs_e = nvs_flash_init();
-    if (nvs_e == ESP_ERR_NVS_NO_FREE_PAGES || nvs_e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        nvs_flash_init();
-    }
+    if (nvs_e != ESP_OK) diag_event(DIAG_NVS_ERROR, nvs_e);
     cfg_load();
     lv_indev_t *ind = lv_indev_get_next(NULL);
     ESP_LOGI(TAG, "设置系统初始化 indev=%p", ind);
     lv_timer_create(pull_timer_cb, 30, NULL);
     settings_log_mem("settings_init");
-    radio_init();
+    if (nvs_e == ESP_OK) radio_init();
     ESP_LOGI(TAG, "设置系统已就绪（顶部下拉呼出）");
 }
 

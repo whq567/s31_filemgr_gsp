@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "bt_link.h"
+#include "sys_diag.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -172,6 +173,7 @@ static void link_event(bt_link_event_t event, uint8_t *addr)
         }
         settings_bt_result(s_link.active, true);
     } else if (cmd == BT_ACT_FAILED) {
+        diag_event(DIAG_BT_FAILURE, s_link.stalled ? -1 : (int)s_link.retries);
         ESP_LOGW(TAG, "A2DP stopped retrying: stalled=%d", s_link.stalled);
         settings_bt_result(s_link.target, false);
     }

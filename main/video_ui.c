@@ -18,6 +18,7 @@
 #include "perf_monitor.h"
 #include "music_bt.h"
 #include "bt_pause.h"
+#include "sys_diag.h"
 static bt_pause_t s_bt_pause;
 #include "music_player.h"
 #include "music_ui.h"
@@ -565,6 +566,7 @@ static void start_movie(int idx, bool restart)
     video_info_t info;
     esp_err_t e = video_player_play_from(s_files[idx].path, s_limit_h, &info, ms);
     if (e != ESP_OK) {
+        diag_event(DIAG_VIDEO_ERROR, e);
         s_cur = -1;
         show_msg(video_player_error());
         return;

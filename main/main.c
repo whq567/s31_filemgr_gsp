@@ -33,6 +33,8 @@ void example_lvgl_unlock(void);
 #include "video_player.h"
 #include "appcfg.h"
 #include "music_player.h"
+#include "sys_diag.h"
+#include "pet_reply.h"
 
 #include "lvgl.h"
 #include "lv_demos.h"
@@ -349,11 +351,17 @@ static void config_tick(lv_timer_t *timer)
 {
     (void)timer;
     appcfg_poll();
+    pet_reply_reap();
+    diag_tick();
 }
 
 void app_main(void)
 {
     esp_reset_reason_t reset_reason = esp_reset_reason();
+    diag_boot(reset_reason_name(reset_reason),
+              reset_reason == ESP_RST_PANIC || reset_reason == ESP_RST_INT_WDT ||
+              reset_reason == ESP_RST_TASK_WDT || reset_reason == ESP_RST_WDT ||
+              reset_reason == ESP_RST_CPU_LOCKUP);
     ESP_LOGI(TAG, "本次启动复位原因: %s (%d)", reset_reason_name(reset_reason), (int)reset_reason);
 
     /* S31 专有：显示模块使能（VCI_EN 高有效），必须在面板初始化前拉高 */
@@ -569,6 +577,7 @@ void app_main(void)
        // lv_disp_set_rotation(NULL, LV_DISP_ROT_180);
 
         filemgr_init();         /* 文件管理器界面（应用；内部挂载 TF 卡） */
+        diag_start();
         appcfg_init();          /* 读取 /sdcard/config/settings.txt */
         lv_timer_create(config_tick, 1000, NULL);
         app_set_brightness(appcfg_get_int("brightness", 80));

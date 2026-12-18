@@ -20,6 +20,7 @@
 #include "lvgl.h"
 #include "home.h"
 #include "perf_monitor.h"
+#include "sys_diag.h"
 #include "pet.h"
 #include "filemgr.h"
 #include "settings.h"
@@ -111,12 +112,13 @@ void home_show_about(void)
              "内部 RAM 剩余: %u KB\n"
              "PSRAM 剩余: %.1f MB\n"
              "开机时间: %02d:%02d:%02d\n"
-             "文件管理: 浏览 / 新建 / 重命名 / 移动 / 删除\n"
-             "预览: 文本分页、BMP/PNG、JPEG（含缩放）\n"
-             "设置: 亮度、Wi-Fi、蓝牙、存储重扫",
+             "复位原因: %s\n"
+             "启动模式: %s\n"
+             "诊断日志: %s",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / (1024.0 * 1024.0),
-             (int)(up / 3600), (int)((up / 60) % 60), (int)(up % 60));
+             (int)(up / 3600), (int)((up / 60) % 60), (int)(up % 60),
+             diag_reset(), diag_safe() ? "安全模式" : "正常", diag_status());
 
     lv_obj_t *l = lv_label_create(m);
     lv_label_set_text(l, buf);

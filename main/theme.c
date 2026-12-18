@@ -18,6 +18,7 @@
 
 #include "esp_log.h"
 #include "theme.h"
+#include "sys_diag.h"
 
 static const char *TAG = "theme";
 
@@ -1602,7 +1603,7 @@ void theme_init(void)
         "/sdcard/theme.json",
         "/sdcard/theme/theme.json",
     };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+    for (size_t i = 0; !diag_safe() && i < sizeof(paths) / sizeof(paths[0]); i++) {
         char *text = read_text_file(paths[i]);
         if (!text) {
             continue;
