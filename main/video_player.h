@@ -78,6 +78,7 @@ esp_err_t video_player_seek(uint32_t ms);
 /** 画面模式：false=等比适应（可能留黑边），true=拉伸铺满 */
 void video_player_set_stretch(bool stretch);
 bool video_player_is_paused(void);
+bool video_player_decoding(void);
 bool video_player_is_mjpeg(void);
 bool video_player_mp4_behind(void);
 bool video_player_finished(void);

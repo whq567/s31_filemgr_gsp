@@ -16,6 +16,9 @@
 #include "driver/i2c_master.h"
 #include "driver/spi_master.h"
 #include "esp_timer.h"
+#include "esp_pm.h"
+#include "esp_private/esp_clk.h"
+#include "power_policy.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_lcd_panel_ops.h"
@@ -128,7 +131,7 @@ static SemaphoreHandle_t lvgl_mux = NULL;
 
 esp_lcd_touch_handle_t tp = NULL;
 
-#define EXAMPLE_LVGL_TICK_PERIOD_MS    2
+#define EXAMPLE_LVGL_TICK_PERIOD_MS    5
 #define EXAMPLE_LVGL_TASK_MAX_DELAY_MS 500
 #define EXAMPLE_LVGL_TASK_MIN_DELAY_MS 1
 #define EXAMPLE_LVGL_TASK_STACK_SIZE   (10 * 1024)
@@ -311,6 +314,29 @@ void example_lvgl_unlock(void)
     xSemaphoreGive(lvgl_mux);
 }
 
+// Called only from LVGL, where the current application and dim state are owned.
+static void update_power_policy(void)
+{
+    static int last_max;
+    static int64_t retry_after;
+    app_id_t app=app_current();
+    if (app==APP_COUNT) return;
+    bool music=clock_dim && !music_player_is_paused() && music_player_current()[0];
+    int max=power_ceiling_mhz(video_player_decoding(),app==APP_PET,music,clock_dim);
+    if (last_max==max || esp_timer_get_time()<retry_after) return;
+    const esp_pm_config_t cfg={
+        .min_freq_mhz=80, .max_freq_mhz=max, .light_sleep_enable=false
+    };
+    esp_err_t err=esp_pm_configure(&cfg);
+    if (err!=ESP_OK) {
+        ESP_LOGW(TAG,"CPU policy %d MHz: %s",max,esp_err_to_name(err));
+        retry_after=esp_timer_get_time()+5000000;
+        return;
+    }
+    last_max=max;
+    ESP_LOGI(TAG,"CPU range 80..%d MHz, active=%d MHz",max,esp_clk_cpu_freq()/1000000);
+}
+
 static void example_lvgl_port_task(void *arg)
 {
     ESP_LOGI(TAG, "Starting LVGL task");
@@ -322,13 +348,15 @@ static void example_lvgl_port_task(void *arg)
         if (example_lvgl_lock(-1)) {
             const int64_t start = esp_timer_get_time();
             task_delay_ms = lv_timer_handler();
+            update_power_policy();
             const int64_t now = esp_timer_get_time();
             handler_time += now - start;
             const int64_t elapsed = now - window_start;
             if (elapsed >= 15000000) {
-                ESP_LOGI(TAG, "Display: chip=%.1f C, LVGL wall=%.1f%%, refresh=%.2f MPix/s, brightness=%d%%",
+                ESP_LOGI(TAG, "Display: chip=%.1f C, LVGL wall=%.1f%%, refresh=%.2f MPix/s, brightness=%d%%, active_cpu=%d MHz",
                          video_chip_temperature(), 100.0 * handler_time / elapsed,
-                         (double)flushed_pixels / elapsed, app_get_brightness());
+                         (double)flushed_pixels / elapsed, clock_dim && s_brightness>5 ? 5 : s_brightness,
+                         esp_clk_cpu_freq()/1000000);
                 window_start = now;
                 handler_time = 0;
                 flushed_pixels = 0;
@@ -561,7 +589,7 @@ void app_main(void)
     }
 
     ESP_LOGI(TAG, "Install LVGL tick timer");
-    // LVGL 的 Tick 接口（使用 esp_timer 生成 2ms 周期性事件）
+    // Keep LVGL time advancing independently of display refresh.
     const esp_timer_create_args_t lvgl_tick_timer_args = {
         .callback = &example_increase_lvgl_tick,
         .name = "lvgl_tick"

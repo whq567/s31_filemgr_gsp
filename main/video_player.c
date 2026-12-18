@@ -143,6 +143,7 @@ static bool s_cur_mp4 = false;
 static atomic_bool s_mp4_behind;
 
 bool video_player_is_mjpeg(void) { return s_running && !s_cur_mp4 && !s_stop; }
+bool video_player_decoding(void) { return s_running && !s_stop && !s_paused && !s_finished; }
 
 bool video_player_mp4_behind(void)
 {
