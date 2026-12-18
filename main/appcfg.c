@@ -63,7 +63,7 @@ static const char *TAG = "appcfg";
 #define CFG_RETRY_MIN_MS       2000
 #define CFG_RETRY_MAX_MS       30000
 
-#define KV_COUNT 10
+#define KV_COUNT 11
 
 typedef struct {
     const char *key;
@@ -74,6 +74,7 @@ typedef struct {
 /* 按需分配各键容量，避免为 768 字节的 video_history 让所有键都占用大缓冲。 */
 static char s_val_brightness[16];
 static char s_auto_light[4];
+static char s_clock_idle[8];
 static char s_val_volume[16];
 static char s_val_music_loop[16];
 static char s_val_video_max_h[16];
@@ -94,10 +95,11 @@ static kv_t s_kv[KV_COUNT] = {
     {"last_music_pos", sizeof(s_val_last_music_pos), s_val_last_music_pos},
     {"video_history",  sizeof(s_val_video_history),  s_val_video_history},
     {"auto_light",     sizeof(s_auto_light),         s_auto_light},
+    {"clock_idle",     sizeof(s_clock_idle),         s_clock_idle},
 };
 
 static const char *const s_defaults[KV_COUNT] = {
-    "80", "100", "0", "480", "0", "0", "", "0", "", "0",
+    "80", "100", "0", "480", "0", "0", "", "0", "", "0", "60",
 };
 
 _Static_assert(sizeof(s_defaults) / sizeof(s_defaults[0]) == KV_COUNT,
@@ -912,7 +914,9 @@ int appcfg_get_int(const char *key, int def)
     errno = 0;
     long n = strtol(kv->val, &end, 10);
     if (errno || *end || n < 0 || n > INT_MAX) return def;
-    if (!strcmp(key, "video_max_h")) {
+    if (!strcmp(key, "clock_idle")) {
+        if (n != 0 && n != 30 && n != 60 && n != 120 && n != 300) return def;
+    } else if (!strcmp(key, "video_max_h")) {
         if (n != 240 && n != 360 && n != 480 && n != 720) return def;
     } else if (!strcmp(key, "brightness") || !strcmp(key, "volume")) {
         if (n > 100) return def;

@@ -29,6 +29,7 @@
 #include "sys_diag.h"
 #include "app_router.h"
 #include "sensor_ui.h"
+#include "desk_clock.h"
 #include "nvs.h"
 #include "esp_check.h"
 #include <stdatomic.h>
@@ -400,6 +401,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
     } else if (base == IP_EVENT) {
         if (id == IP_EVENT_STA_GOT_IP) {
+            desk_clock_network_ready();
             wifi_set_status("已连接（已获取 IP）");
             wifi_config_t wc = {0};
             if (esp_wifi_get_config(WIFI_IF_STA, &wc) == ESP_OK && wc.sta.ssid[0]) {

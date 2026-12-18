@@ -25,10 +25,15 @@ static int manual = 80, auto_light;
 sensor_sample_t sensors_read(void) { return sample; }
 int app_get_brightness(void) { return manual; }
 void app_set_brightness(int v) { manual = v; }
-void appcfg_set_int(const char *key, int v) { assert(!strcmp(key, "auto_light")); auto_light = v; }
+static int clock_delay;
+void appcfg_set_int(const char *key, int v) {
+    if (!strcmp(key,"clock_idle")) { clock_delay=v; return; }
+    assert(!strcmp(key, "auto_light")); auto_light = v;
+}
 int appcfg_get_int(const char *key, int def) { return !strcmp(key,"auto_light") ? auto_light : def; }
 #include "src/extra/libs/png/lodepng.h"
 static lv_color_t pixels[460*460];
+#include "clock_views.h"
 static int clicked;
 static void hit(lv_event_t *e) { clicked = (int)(intptr_t)lv_event_get_user_data(e); }
 static void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *colors)
@@ -153,6 +158,7 @@ static void test_views(const char *mode)
     sample.battery_ok = false;
     battery_icon_update();
     assert(!strcmp(lv_label_get_text(lv_obj_get_child(bar,0)), "--%"));
+    test_clock_views(disp);
     const theme_home_tile_t *t=&s_theme.home.tiles[0];
     if(t->art_png) {
         uint8_t *rgba=NULL;

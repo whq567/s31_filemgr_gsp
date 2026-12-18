@@ -8,6 +8,7 @@ idf_component_register(SRCS "main.c" "filemgr.c" "settings.c" "home.c" "music_pl
 
 target_sources(${COMPONENT_LIB} PRIVATE prompt_store.c sys_diag.c app_router.c apps.c app_resource.c)
 target_sources(${COMPONENT_LIB} PRIVATE sensors.c sensor_ui.c shake.c)
+target_sources(${COMPONENT_LIB} PRIVATE clock_time.c desk_clock.c dial_face.c dial_math.c)
 foreach(prompt feed pat rest)
     configure_file("pet_prompts/${prompt}.pcm"
                    "${CMAKE_BINARY_DIR}/tf-pack/config/pet_prompts/${prompt}.pcm" COPYONLY)

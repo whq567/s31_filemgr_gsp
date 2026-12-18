@@ -37,6 +37,7 @@ void example_lvgl_unlock(void);
 #include "pet_reply.h"
 #include "apps.h"
 #include "sensors.h"
+#include "desk_clock.h"
 
 #include "lvgl.h"
 #include "lv_demos.h"
@@ -71,13 +72,22 @@ static const char *reset_reason_name(esp_reset_reason_t r)
 /* 屏幕面板句柄（供设置界面调节亮度用） */
 static esp_lcd_panel_handle_t s_panel = NULL;
 static int s_brightness = 80;
+static bool clock_dim;
+
+void app_clock_dim(bool dim)
+{
+    clock_dim = dim;
+    int value = dim && s_brightness > 5 ? 5 : s_brightness;
+    ESP_LOGI("clock", "Clock standby=%d brightness=%d%%", dim, value);
+    if (s_panel) esp_lcd_panel_co5300_set_brightness(s_panel, (uint8_t)value);
+}
 
 void app_set_brightness(int percent)
 {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     s_brightness = percent;
-    if (s_panel) {
+    if (s_panel && !clock_dim) {
         esp_lcd_panel_co5300_set_brightness(s_panel, (uint8_t)percent);
     }
 }
@@ -255,6 +265,10 @@ static void example_lvgl_touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *lv_data)
     esp_err_t err = esp_lcd_touch_get_data(tp, &point, &tp_cnt, 1);
 
     /* 3. 反馈给 LVGL */
+    if (desk_clock_filter_touch(err == ESP_OK && tp_cnt > 0)) {
+        lv_data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
     if (err == ESP_OK && tp_cnt > 0) {
         lv_data->point.x = point.x;
         lv_data->point.y = point.y;

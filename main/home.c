@@ -23,6 +23,7 @@
 #include "sys_diag.h"
 #include "app_router.h"
 #include "sensor_ui.h"
+#include "desk_clock.h"
 #include "filemgr.h"
 #include "settings.h"
 #include "music_ui.h"
@@ -43,8 +44,8 @@ LV_FONT_DECLARE(cjk_font_24);
 static lv_obj_t *s_home = NULL;
 static lv_obj_t *s_stat = NULL;
 static lv_obj_t *s_tv = NULL;
-static lv_obj_t *s_page_objs[THEME_HOME_MAX_PAGES];
-static lv_obj_t *s_dots[THEME_HOME_MAX_PAGES];
+static lv_obj_t *s_page_objs[THEME_HOME_MAX_PAGES+1];
+static lv_obj_t *s_dots[THEME_HOME_MAX_PAGES+1];
 static int s_page_count = 0;
 static int s_dot_count = 0;
 
@@ -68,16 +69,17 @@ static void set_cjk(lv_obj_t *o)
 static void stat_timer_cb(lv_timer_t *t)
 {
     (void)t;
-    if (!s_stat || (s_home && lv_obj_has_flag(s_home, LV_OBJ_FLAG_HIDDEN))) {
+    if (!s_stat || desk_clock_asleep() || (s_home && lv_obj_has_flag(s_home, LV_OBJ_FLAG_HIDDEN))) {
         return;
     }
-    int64_t up = esp_timer_get_time() / 1000000;
+    char local[6];
+    desk_clock_text(local);
     char buf[80];
-    snprintf(buf, sizeof(buf), "WiFi%s BT%s %02d:%02d",
+    snprintf(buf, sizeof(buf), "WiFi%s BT%s %s",
              settings_wifi_ready() ? "开" : "关",
              settings_bt_ready() ? "开" : "关",
-             (int)((up / 60) % 60), (int)(up % 60));
-    lv_label_set_text(s_stat, buf);
+             local);
+    if (strcmp(lv_label_get_text(s_stat), buf)) lv_label_set_text(s_stat, buf);
     battery_icon_update();
 }
 
@@ -425,11 +427,6 @@ void home_init(void)
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *title = lv_label_create(bar);
-    lv_label_set_text(title, "S31");
-    lv_obj_set_style_text_color(title, C_ACCENT, 0);
-    lv_obj_align(title, LV_ALIGN_LEFT_MID, 10, 0);
-
     lv_obj_t *pet = lv_btn_create(bar);
     lv_obj_set_size(pet, 72, 34);
     lv_obj_align(pet, LV_ALIGN_LEFT_MID, 56, 0);
@@ -457,6 +454,9 @@ void home_init(void)
     lv_obj_move_background(s_tv);   /* 置于状态栏之下 */
 
     build_home_pages(home);
+    lv_obj_t *clock_page = lv_tileview_add_tile(s_tv, (uint8_t)s_page_count, 0, LV_DIR_LEFT);
+    s_page_objs[s_page_count++] = clock_page;
+    desk_clock_init(s_home, bar, s_tv, clock_page);
     lv_obj_set_tile_id(s_tv, 0, 0, LV_ANIM_OFF);
     build_page_dots();
 
@@ -474,6 +474,7 @@ void home_show(void)
 {
     if (s_home) {
         lv_obj_clear_flag(s_home, LV_OBJ_FLAG_HIDDEN);
+        lv_disp_trig_activity(NULL);
         lv_obj_move_foreground(s_home);
         stat_timer_cb(NULL);   /* 回到桌面立即刷新一次状态栏 */
     }
