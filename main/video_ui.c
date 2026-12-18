@@ -507,8 +507,8 @@ static void list_sync(void)
     if (count == s_file_cnt) return;
     while (count > s_file_cnt) lv_obj_del(lv_obj_get_child(s_list, --count));
     for (int i = 0; i < s_file_cnt; ++i) {
-        const char *nm = strrchr(s_files[i].path, '/');
-        nm = nm ? nm + 1 : s_files[i].path;
+        char nm[VIDEO_PATH_MAX];
+        video_file_title(&s_files[i], nm);
         lv_obj_t *row = lv_obj_get_child(s_list, i);
         if (!row) {
             row = lv_btn_create(s_list);
@@ -550,9 +550,8 @@ static void video_ui_play_index(int idx)
     s_playing = true;
     lv_obj_add_flag(s_img, LV_OBJ_FLAG_HIDDEN);
 
-    const char *p = s_files[idx].path;
-    const char *nm = strrchr(p, '/');
-    nm = nm ? nm + 1 : p;
+    char nm[VIDEO_PATH_MAX];
+    video_file_title(&s_files[idx], nm);
     lv_label_set_text(s_title, nm);
 
     char b[96];

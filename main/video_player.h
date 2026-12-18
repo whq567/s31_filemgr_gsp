@@ -28,6 +28,7 @@ float video_chip_temperature(void);
 typedef struct {
     char path[VIDEO_PATH_MAX];
     uint32_t size;
+    uint8_t parts;
 } video_file_t;
 
 typedef struct {
@@ -47,6 +48,7 @@ void video_player_init(void);
 
 /** 重新扫描 .avi 文件 */
 int video_player_scan(void);
+void video_file_title(const video_file_t *file, char title[VIDEO_PATH_MAX]);
 
 /** 获取已扫描列表（PSRAM） */
 const video_file_t *video_player_files(int *count);

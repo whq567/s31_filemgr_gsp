@@ -2,7 +2,8 @@
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Files,
     [ValidateSet("avi", "mp4", "both")][string]$Mode = "",
     [int]$AvHeight = 340,
-    [int]$AvFps = 20,
+    [ValidateRange(1, 120)][int]$AvFps = 30,
+    [ValidateRange(1, 4095)][int]$AvMaxMiB = 3800,
     [int]$Mp4Height = 340,
     [int]$Mp4Fps = 12,
     [string]$Ffmpeg = "",
@@ -35,6 +36,69 @@ function Select-VideoFiles {
         return @()
     }
     return @($dlg.FileNames)
+}
+
+function Invoke-AviConversion {
+    param([string]$Source, [string]$Destination)
+    $limit = [long]$AvMaxMiB * 1MB
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("s31-" + [guid]::NewGuid().ToString("N"))
+    [void][IO.Directory]::CreateDirectory($work)
+    $master = Join-Path $work "master.avi"
+    $progress = Join-Path $work "progress.txt"
+    $audioFilter = @()
+    if (44100 % $AvFps -eq 0) {
+        $samples = 44100 / $AvFps
+        $audioFilter = @("-af", "aresample=44100,asetnsamples=n=${samples}:p=0")
+    }
+    try {
+        Write-Host "MJPEG ${AvFps}fps，每段上限 $AvMaxMiB MiB"
+        & $ff -nostdin -hide_banner -loglevel error -stats -progress $progress -i $Source `
+            -map 0:v:0 -map "0:a:0?" `
+            -vf "scale=460:${AvHeight}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=neighbor,fps=$AvFps" `
+            -c:v mjpeg -q:v 4 -pix_fmt yuvj420p @audioFilter `
+            -c:a pcm_s16le -ar 44100 -ac 2 -f avi $master
+        if ($LASTEXITCODE -ne 0) { throw "FFmpeg 编码失败" }
+        $parts = @(Get-Item -LiteralPath $master)
+        if ($parts[0].Length -gt $limit) {
+            $last = Get-Content -LiteralPath $progress -Tail 40 |
+                Where-Object { $_ -match '^out_time_us=[0-9]+$' } | Select-Object -Last 1
+            if (!$last) { throw "未能获取编码时长" }
+            $duration = [long]($last.Split('=')[1]) / 1000000.0
+            $seconds = [Math]::Max(1.0, [Math]::Floor($duration / [Math]::Ceiling($parts[0].Length / $limit)))
+            # Remux the original encode on each retry. Check actual bytes including AVI indexes.
+            do {
+                Write-Host "正在无损分段，每段约 $seconds 秒..."
+                $pattern = Join-Path ($work.Replace('%', '%%')) "part%06d.avi"
+                & $ff -nostdin -hide_banner -loglevel error -i $master -map 0 -c copy `
+                    -f segment -segment_format avi -segment_time $seconds -reset_timestamps 1 $pattern
+                if ($LASTEXITCODE -ne 0) { throw "FFmpeg 分段失败" }
+                $parts = @(Get-ChildItem -LiteralPath $work -File -Filter "part*.avi" | Sort-Object Name)
+                if (!$parts.Count) { throw "未生成分段文件" }
+                $largest = ($parts | Measure-Object Length -Maximum).Maximum
+                if ($largest -le $limit) { break }
+                if ($seconds -le 1) { throw "单秒数据超过分段上限，请增大 -AvMaxMiB" }
+                foreach ($part in $parts) { Remove-Item -LiteralPath $part.FullName }
+                $seconds = [Math]::Max(1.0, [Math]::Floor($seconds * $limit / $largest * 0.95))
+            } while ($true)
+        }
+        $stem = $Destination.Substring(0, $Destination.Length - 4)
+        $targets = @(for ($i = 0; $i -lt $parts.Count; $i++) {
+            if ($parts.Count -eq 1) { $Destination }
+            else { $stem + ('_part{0:D3}.avi' -f ($i+1)) }
+        })
+        if ($parts.Count -gt 1) {
+            $next = $stem + ('_part{0:D3}.avi' -f ($parts.Count+1))
+            if (Test-Path -LiteralPath $next) { throw "存在旧分段 $next，请先移走旧分段后重试" }
+        }
+        for ($i = 0; $i -lt $parts.Count; $i++) {
+            Move-Item -LiteralPath $parts[$i].FullName -Destination $targets[$i] -Force
+            Write-Host "  -> $($targets[$i])" -ForegroundColor Green
+        }
+        return $targets
+    } finally {
+        Get-ChildItem -LiteralPath $work -File | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+        [IO.Directory]::Delete($work)
+    }
 }
 
 $ff = Find-Ffmpeg $Ffmpeg
@@ -73,14 +137,14 @@ if ($inFiles.Count -eq 0) {
 if (-not $Mode) {
     Write-Host ""
     Write-Host "选择输出格式：" -ForegroundColor Cyan
-    Write-Host "  1) MJPEG AVI（硬件解码，最流畅）"
-    Write-Host "  2) H.264 Baseline MP4（软解，460 宽 / 12fps）  <- 默认"
+    Write-Host "  1) MJPEG AVI（硬件解码，${AvFps}fps）  <- 默认"
+    Write-Host "  2) H.264 Baseline MP4（软解，460 宽 / ${Mp4Fps}fps）"
     Write-Host "  3) 两个都生成"
-    $sel = Read-Host "直接回车 = 2（MP4 12fps）"
+    $sel = Read-Host "直接回车 = 1（AVI ${AvFps}fps）"
     switch ($sel.Trim()) {
-        "1" { $Mode = "avi" }
+        "2" { $Mode = "mp4" }
         "3" { $Mode = "both" }
-        default { $Mode = "mp4" }
+        default { $Mode = "avi" }
     }
 }
 
@@ -96,20 +160,11 @@ foreach ($in in $inFiles) {
     Write-Host "正在转换: $([System.IO.Path]::GetFileName($in))" -ForegroundColor Cyan
 
     if ($Mode -eq "avi" -or $Mode -eq "both") {
-        $out = Join-Path $dir ($base + "_mjpeg.avi")
-        $prev_eap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        & $ff -y -hide_banner -loglevel error -stats -i $in `
-            -vf "scale=460:${AvHeight}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=neighbor" -r $AvFps `
-            -c:v mjpeg -q:v 4 -pix_fmt yuvj420p `
-            -c:a pcm_s16le -ar 44100 -ac 2 -f avi $out 2>&1 | ForEach-Object { Write-Host $_ }
-        $ffrc = $LASTEXITCODE
-        $ErrorActionPreference = $prev_eap
-        if ($ffrc -eq 0) {
-            Write-Host "  -> $out" -ForegroundColor Green
-            $done += $out
-        } else {
-            Write-Host "  AVI 转换失败" -ForegroundColor Red
+        $out = Join-Path $dir ($base + "_mjpeg_${AvFps}fps.avi")
+        try {
+            $done += @(Invoke-AviConversion -Source $in -Destination $out)
+        } catch {
+            Write-Host "  AVI 转换失败：$($_.Exception.Message)" -ForegroundColor Red
             $failed += $out
         }
     }

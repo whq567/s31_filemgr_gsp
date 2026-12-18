@@ -164,6 +164,52 @@ static bool is_video(const char *name)
     return false;
 }
 
+// Only the converter's trailing _partNNN.avi convention participates.
+static bool avi_part_path(const char *first, unsigned number, char path[VIDEO_PATH_MAX])
+{
+    size_t len = strlen(first);
+    if (len <= 12 || len >= VIDEO_PATH_MAX || number < 1 || number > 999 ||
+        strcasecmp(first + len - 12, "_part001.avi")) return false;
+    memcpy(path, first, len + 1);
+    path[len-7] = '0' + number/100;
+    path[len-6] = '0' + number/10%10;
+    path[len-5] = '0' + number%10;
+    return true;
+}
+
+static int group_video_parts(video_file_t *files, int count)
+{
+    char path[VIDEO_PATH_MAX];
+    for (int i = 0; i < count; ++i) files[i].parts = 1;
+    for (int i = 0; i < count; ++i) {
+        for (int n = 2; n <= count && avi_part_path(files[i].path, n, path); ++n) {
+            int j = 0;
+            while (j < count && strcasecmp(files[j].path, path)) ++j;
+            if (j == count) break;
+            files[j].parts = 0;
+            files[i].parts++;
+        }
+    }
+    int kept = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!files[i].parts) continue;
+        if (kept != i) files[kept] = files[i];
+        kept++;
+    }
+    return kept;
+}
+
+void video_file_title(const video_file_t *file, char title[VIDEO_PATH_MAX])
+{
+    const char *name = strrchr(file->path, '/');
+    name = name ? name + 1 : file->path;
+    size_t len = strlen(name);
+    if (file->parts > 1 && len > 12)
+        snprintf(title, VIDEO_PATH_MAX, "%.*s.avi (%u)", (int)len-12, name, (unsigned)file->parts);
+    else
+        snprintf(title, VIDEO_PATH_MAX, "%s", name);
+}
+
 static void scan_dir(const char *dir, int depth)
 {
     if (s_file_count >= VIDEO_MAX_FILES) {
@@ -209,6 +255,7 @@ int video_player_scan(void)
 {
     s_file_count = 0;
     scan_dir(MOUNT_POINT, 0);
+    s_file_count = group_video_parts(s_files, s_file_count);
     ESP_LOGI(TAG, "扫描完成: %d 个视频", s_file_count);
     return s_file_count;
 }
@@ -270,6 +317,7 @@ typedef struct {
     uint32_t width, height;
     uint32_t frame_us;
     uint32_t total_frames;
+    uint32_t video_scale, video_rate;
     uint32_t movi_start, movi_end, super_pos, super_size, riff_end;
     int video_stream;
     int audio_stream;
@@ -334,6 +382,8 @@ static void parse_strl(FIL *fp, uint32_t start, uint32_t end, avi_t *avi, int st
                 if (!memcmp(fcc, "vids", 4)) {
                     avi->video_handler = le32(b + 4);
                     avi->video_stream = stream_idx;
+                    avi->video_scale = scale;
+                    avi->video_rate = rate;
                     if (avi->frame_us == 0 && scale && rate) {
                         avi->frame_us = (uint32_t)((uint64_t)scale * 1000000 / rate);
                     }
@@ -415,7 +465,7 @@ static void parse_hdrl(FIL *fp, uint32_t start, uint32_t end, avi_t *avi)
     }
 }
 
-static bool avi_parse(FIL *fp, avi_t *avi)
+static bool avi_parse(FIL *fp, avi_t *avi, bool header_only)
 {
     memset(avi, 0, sizeof(*avi));
     avi->video_stream = -1;
@@ -455,6 +505,7 @@ static bool avi_parse(FIL *fp, avi_t *avi)
                 if (avi->movi_start == 0) {
                     avi->movi_start = pos + 12;
                     avi->movi_end = pos + 8 + sz;
+                    if (header_only) break;
                 }
             }
         } else if (!memcmp(ch, "idx1", 4)) {
@@ -2580,13 +2631,38 @@ static bool avi_find_next_movi(avi_io_t *io, uint32_t pos, uint32_t *out_start, 
     }
 }
 
-static void video_worker(void *arg)
-{
-    (void)arg;
-    s_finished = false;
-    s_pos_ms = s_seek_ms;
+// Immutable until the worker exits, even if the media list is rescanned.
+static uint32_t s_part_start[VIDEO_MAX_FILES + 1];
+static unsigned s_part_count;
 
-    FIL *fp = avi_open(s_play_path);
+// The AVI main header truncates 30 fps to 33333 us. Use the stream
+// timebase for part boundaries so a 30-frame clip lasts exactly 1 s.
+static uint64_t avi_duration_us(const avi_t *avi)
+{
+    if (avi->video_rate && avi->video_scale) {
+        uint64_t ticks = (uint64_t)avi->total_frames * avi->video_scale;
+        if (ticks <= UINT64_MAX / 1000000) return ticks * 1000000 / avi->video_rate;
+    }
+    return (uint64_t)avi->total_frames * (avi->frame_us ? avi->frame_us : 33333);
+}
+
+static unsigned avi_part_at(uint32_t ms)
+{
+    unsigned i = 0;
+    while (i + 1 < s_part_count && ms >= s_part_start[i+1]) ++i;
+    return i;
+}
+
+static uint32_t avi_local_audio_ms(uint32_t base)
+{
+    uint32_t played = music_player_position_ms();
+    return played > base ? played - base : 0;
+}
+
+static bool play_avi_part(const char *path, uint32_t base_ms, uint32_t seek_ms, uint32_t audio_base)
+{
+    bool complete = false;
+    FIL *fp = avi_open(path);
     if (!fp) {
         snprintf(s_err, sizeof(s_err), "无法打开文件");
         goto done;
@@ -2594,7 +2670,7 @@ static void video_worker(void *arg)
     /* Index lookup and streaming use the same scratch space, never the task stack. */
     uint8_t *iobuf = ps_malloc(64 * 1024);
     avi_t avi;
-    if (!avi_parse(fp, &avi) || avi.video_stream < 0) {
+    if (!avi_parse(fp, &avi, !seek_ms) || avi.video_stream < 0) {
         snprintf(s_err, sizeof(s_err), "不是有效的 MJPEG AVI 文件");
         goto done_fp;
     }
@@ -2617,17 +2693,17 @@ static void video_worker(void *arg)
     calc_fit(avi.width, avi.height, &dw, &dh);
 
     uint32_t frame_us = avi.frame_us ? avi.frame_us : 33333;
-    s_dur_ms = (uint32_t)((uint64_t)avi.total_frames * frame_us / 1000);
+    uint32_t duration_ms = (uint32_t)(avi_duration_us(&avi) / 1000);
     ESP_LOGI(TAG, "AVI bytes=%lu frames=%lu duration=%lums first_end=%lu indx=%lu",
-             (unsigned long)f_size(fp), (unsigned long)avi.total_frames, (unsigned long)s_dur_ms,
+             (unsigned long)f_size(fp), (unsigned long)avi.total_frames, (unsigned long)duration_ms,
              (unsigned long)avi.movi_end, (unsigned long)avi.super_size);
     uint32_t seek_frame = 0;
     uint32_t seek_file_pos = 0;
     bool do_seek = false;
-    if (s_seek_ms > 0) {
-        uint32_t target_ms = s_seek_ms;
-        if (s_dur_ms > 0 && target_ms >= s_dur_ms) {
-            target_ms = s_dur_ms - 1;
+    if (seek_ms > 0) {
+        uint32_t target_ms = seek_ms;
+        if (duration_ms > 0 && target_ms >= duration_ms) {
+            target_ms = duration_ms - 1;
         }
         seek_frame = (uint32_t)((uint64_t)target_ms * 1000 / frame_us);
         if (seek_frame >= avi.total_frames) {
@@ -2643,7 +2719,7 @@ static void video_worker(void *arg)
         }
     }
     ESP_LOGI(TAG, "开始播放 %s: %lux%lu @%luus, 音频 %s (%luHz %uch %ubit)",
-             s_play_path, (unsigned long)avi.width, (unsigned long)avi.height,
+             path, (unsigned long)avi.width, (unsigned long)avi.height,
              (unsigned long)frame_us,
              avi.has_audio ? (avi.audio_format == 1 ? "PCM" : "MP3") : "无",
              (unsigned long)avi.audio_rate, avi.audio_channels, avi.audio_bits);
@@ -2656,7 +2732,7 @@ static void video_worker(void *arg)
     adec_t adec;
     adec_init(&adec, avi.has_audio ? avi.audio_format : 0);
 
-    music_player_begin_stream();
+
 
     uint8_t *chunk = NULL;
     size_t chunk_cap = 0;
@@ -2669,7 +2745,7 @@ static void video_worker(void *arg)
     int64_t dbg_last_wall = esp_timer_get_time();
     avi_io_t ioi = {0};
     uint32_t pos = do_seek ? seek_file_pos : avi.movi_start;
-    s_pos_ms = (uint32_t)((uint64_t)frame_idx * frame_us / 1000);
+    s_pos_ms = base_ms + (uint32_t)((uint64_t)frame_idx * frame_us / 1000);
 
     if (avi_seek_abs(fp, pos) != 0) {
         snprintf(s_err, sizeof(s_err), "定位视频数据失败");
@@ -2693,6 +2769,7 @@ static void video_worker(void *arg)
             pos += padding;
             uint32_t ns = 0, ne = 0;
             if (!avi_find_next_movi(&ioi, pos, &ns, &ne) || ne <= ns) {
+                complete = !f_error(fp) && (s_part_count == 1 || frame_idx >= avi.total_frames);
                 ESP_LOGI(TAG, "AVI seg: no next movi at pos=%lu (playback end)", (unsigned long)pos);
                 break;
             }
@@ -2777,7 +2854,7 @@ static void video_worker(void *arg)
             if (segment_changed && started) {
                 // Only charge elapsed time to the timeline if PCM also advanced.
                 int64_t pts = (int64_t)frame_idx * frame_us;
-                uint32_t pcm = music_player_position_ms();
+                uint32_t pcm = avi_local_audio_ms(audio_base);
                 int64_t audio_pts = (int64_t)seek_frame * frame_us + (int64_t)pcm * 1000;
                 if (avi.has_audio && music_bt_connected() && pcm &&
                     audio_pts > pts - 250000 && audio_pts < pts + 250000) pts = audio_pts;
@@ -2797,7 +2874,7 @@ static void video_worker(void *arg)
                 if (!aio_skip(&ioi, sz + (sz & 1))) break;
                 pos += sz + (sz & 1);
                 ++frame_idx;
-                s_pos_ms = (uint64_t)frame_idx * frame_us / 1000;
+                s_pos_ms = base_ms + (uint64_t)frame_idx * frame_us / 1000;
                 continue;
             }
         }
@@ -2839,10 +2916,10 @@ static void video_worker(void *arg)
             if (!primed && music_bt_connected() && music_player_buffer_bytes() >= 4096) {
                 primed = true;
                 while (!s_stop && !s_paused && music_bt_connected() &&
-                       !music_player_position_ms() && esp_timer_get_time()-aw0 < 1800000) {
+                       !avi_local_audio_ms(audio_base) && esp_timer_get_time()-aw0 < 1800000) {
                     vTaskDelay(pdMS_TO_TICKS(5));
                 }
-                uint32_t played = music_player_position_ms();
+                uint32_t played = avi_local_audio_ms(audio_base);
                 if (started) {
                     int64_t now = esp_timer_get_time();
                     start_us = now - pause_shift - (int64_t)seek_frame * frame_us - (int64_t)played * 1000;
@@ -2876,7 +2953,7 @@ static void video_worker(void *arg)
                         dbg_last_wall = now_us;
                     }
                     // Only discipline the wall clock while A2DP is consuming PCM.
-                    uint32_t played = music_player_position_ms();
+                    uint32_t played = avi_local_audio_ms(audio_base);
                     if (avi.has_audio && music_bt_connected() && played > played_prev) {
                         drift = now_us - start_us - pause_shift -
                                 ((int64_t)seek_frame * frame_us + (int64_t)played * 1000);
@@ -2896,7 +2973,7 @@ static void video_worker(void *arg)
                     if (!s_stop) {
                         publish_frame(fb, dw, dh);
                         frame_idx++;
-                        s_pos_ms = (uint32_t)((uint64_t)frame_idx * frame_us / 1000);
+                        s_pos_ms = base_ms + (uint32_t)((uint64_t)frame_idx * frame_us / 1000);
                         if (++produced == 100) {
                             int64_t now = esp_timer_get_time();
                             ESP_LOGI(TAG, "MJPEG 100 frames %lldms drop=%u drift=%lldms bt=%d abuf=%u "
@@ -2928,17 +3005,41 @@ done_stream:
     free(chunk);
     vdec_deinit(&dec);
     adec_deinit(&adec);
-    music_player_end_stream();
-    s_finished = true;
 
 done_fp:
-    s_finished = true;
     f_close(fp);
     free(fp);
     if (iobuf) {
         free(iobuf);
     }
 done:
+    if (!complete && !s_stop && !s_err[0]) snprintf(s_err, sizeof(s_err), "AVI 读取中断");
+    return complete && !s_stop && !s_err[0];
+}
+
+static void video_worker(void *arg)
+{
+    (void)arg;
+    char path[VIDEO_PATH_MAX];
+    unsigned first = avi_part_at(s_seek_ms);
+    if (!s_stop) music_player_begin_stream();
+    if (s_paused) music_player_set_pause(true);
+    for (unsigned i = first; i < s_part_count && !s_stop; ++i) {
+        if (i && !avi_part_path(s_play_path, i+1, path)) {
+            snprintf(s_err, sizeof(s_err), "AVI 分段路径错误");
+            break;
+        }
+        uint32_t local = i == first ? s_seek_ms - s_part_start[i] : 0;
+        // Keep queued PCM across file boundaries. The A2DP ring is 44.1 kHz stereo S16.
+        uint32_t audio_base = music_player_position_ms() +
+            (uint32_t)((uint64_t)music_player_buffer_bytes() * 1000 / (44100 * 4));
+        ESP_LOGI(TAG, "AVI part=%u/%u base=%u local=%u total=%u", i+1, s_part_count,
+                 (unsigned)s_part_start[i], (unsigned)local, (unsigned)s_dur_ms);
+        if (!play_avi_part(i ? path : s_play_path, s_part_start[i], local, audio_base)) break;
+        if (s_part_count > 1) s_pos_ms = s_part_start[i+1];
+    }
+    music_player_end_stream();
+    s_finished = true;
     s_running = false;
     vTaskDelete(NULL);
 }
@@ -3004,14 +3105,43 @@ static esp_err_t video_player_start(const char *path, uint32_t max_height, video
         return ESP_ERR_NOT_FOUND;
     }
     avi_t avi;
-    bool ok = avi_parse(fp, &avi) && avi.video_stream >= 0;
+    bool ok = avi_parse(fp, &avi, true) && avi.video_stream >= 0;
     f_close(fp);
     free(fp);
     if (!ok) {
         snprintf(s_err, sizeof(s_err), "不是有效的 MJPEG AVI 文件");
         return ESP_ERR_INVALID_ARG;
     }
-    s_dur_ms = (uint32_t)((uint64_t)avi.total_frames * (avi.frame_us ? avi.frame_us : 33333) / 1000);
+    s_part_count = 1;
+    for (int i = 0; i < s_file_count; ++i) {
+        if (!strcmp(path, s_files[i].path) && s_files[i].parts > 1) {
+            s_part_count = s_files[i].parts;
+            break;
+        }
+    }
+    s_part_start[0] = 0;
+    uint64_t total_us = 0;
+    for (unsigned i = 0; i < s_part_count; ++i) {
+        avi_t part = avi;
+        if (i) {
+            char next[VIDEO_PATH_MAX];
+            FIL *other = avi_part_path(path, i+1, next) ? avi_open(next) : NULL;
+            bool valid = other && avi_parse(other, &part, true) && part.video_stream >= 0;
+            if (other) { f_close(other); free(other); }
+            if (!valid || part.video_handler != avi.video_handler || part.width != avi.width ||
+                part.height != avi.height || part.frame_us != avi.frame_us) {
+                snprintf(s_err, sizeof(s_err), "无法读取或格式不匹配 part%03u", i+1);
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+        total_us += avi_duration_us(&part);
+        if ((s_part_count > 1 && !part.total_frames) || total_us / 1000 > UINT32_MAX) {
+            snprintf(s_err, sizeof(s_err), "AVI 时长无效 part%03u", i+1);
+            return ESP_ERR_INVALID_ARG;
+        }
+        s_part_start[i+1] = (uint32_t)(total_us / 1000);
+    }
+    s_dur_ms = s_part_start[s_part_count];
     char h4[5] = { (char)(avi.video_handler & 0xFF), (char)((avi.video_handler >> 8) & 0xFF),
                    (char)((avi.video_handler >> 16) & 0xFF), (char)((avi.video_handler >> 24) & 0xFF), 0 };
     if (strcasecmp(h4, "MJPG") != 0 && strncasecmp(h4, "dmb1", 4) != 0) {
@@ -3030,7 +3160,7 @@ static esp_err_t video_player_start(const char *path, uint32_t max_height, video
         info->width = avi.width;
         info->height = avi.height;
         info->fps_x100 = avi.frame_us ? (uint32_t)(100000000ULL / avi.frame_us) : 0;
-        info->duration_ms = (uint32_t)((uint64_t)avi.total_frames * (avi.frame_us ? avi.frame_us : 33333) / 1000);
+        info->duration_ms = s_dur_ms;
         info->audio_rate = avi.audio_rate;
         info->audio_channels = avi.audio_channels;
         info->audio_bits = avi.audio_bits;

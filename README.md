@@ -139,15 +139,17 @@ v5 历史固件启动验证（COM3，SD 卡仍为旧 v3 主题，其中带有旧
 **最简单用法：把视频文件（可多个，也可以是文件夹）拖到 `tools\convert_video.cmd` 上**；
 或者双击它，在弹出的窗口里选择视频文件，然后选择输出格式：
 
-  1) MJPEG AVI（硬件解码，最流畅）
-  2) H.264 Baseline MP4（CPU 软解，默认 12fps）← 直接回车默认
+  1) MJPEG AVI（硬件解码，默认 30fps）← 直接回车默认
+  2) H.264 Baseline MP4（CPU 软解，默认 12fps）
   3) 两个都生成
 
 转换完成后会打印文件路径并自动打开输出文件夹：
-- `*_mjpeg.avi`：MJPEG + PCM 44.1kHz 立体声，**按屏幕视频区 460×340 等比适配** / 20fps（最近邻缩放，边缘不模糊）
+- `*_mjpeg_30fps.avi`：MJPEG + PCM 44.1kHz 立体声，**按屏幕视频区 460×340 等比适配** / 30fps（最近邻缩放，边缘不模糊）
 - `*_h264baseline.mp4`：H.264 Constrained Baseline + AAC，默认 **460 宽（16:9 为 460×258）+ 12fps**（最近邻缩放；软解已在 1:1 转换路径上优化；脚本加了 `-g $Mp4Fps`，最多约 1 秒一个关键帧，便于拖动 seek）
 
-命令行（可选）：`convert_video.ps1 输入.mp4 -Mode avi|mp4|both [-AvHeight 340 -AvFps 20 -Mp4Height 340 -Mp4Fps 12] [-NoOpen]`
+AVI 文件名包含输出帧率。低帧率源会重复部分画面，转换不做运动插帧。为适配 FAT32，AVI 默认每段最多 3800 MiB。小文件仍输出单个 AVI，超限时自动生成 `*_part001.avi`、`*_part002.avi` 等，请将所有分段复制到 TF 卡同一目录。固件会把从 `_part001.avi` 开始、同名前缀且编号连续的文件合并为一个条目，显示段数，使用全片进度条自动续播。拖动进度可跨段，循环播放从第一段重新开始。缺号后的文件单独列出。分段须保持相同的 MJPEG 格式、分辨率和帧率。扫描上限为 64 个视频文件，分段也计入。可用 `-AvMaxMiB 2000` 调小上限。转换器在系统临时目录编码完整文件，再按时长无损拆分并检查每段大小，超限会缩短分段重试。长片请为临时目录预留约两倍输出大小的空间。MP4 不自动分段。
+
+命令行（可选）：`convert_video.ps1 输入.mp4 -Mode avi|mp4|both [-AvHeight 340 -AvFps 30 -AvMaxMiB 3800 -Mp4Height 340 -Mp4Fps 12] [-NoOpen]`
 
 脚本会依次找 `tools\ffmpeg.exe`、`E:\tools\ffmpeg\ffmpeg.exe`、PATH 里的 ffmpeg；
 找不到会提示用 `winget install --id Gyan.FFmpeg -e` 安装，或下载 ffmpeg essentials。
