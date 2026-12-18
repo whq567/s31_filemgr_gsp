@@ -2,13 +2,15 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "pet_wav.h"
 
 #define PET_REPLY_TEXT 448
 void pet_reply_context(unsigned generation);
 bool pet_reply_playing(void);
 void pet_reply_reap(void);
 void pet_reply_discard(unsigned generation);
-bool pet_tts_probe(void);
+bool pet_cloud_speech(const char *text, pet_wav_t *wav);
+bool pet_reply_cloud(pet_wav_t wav, unsigned generation);
 bool pet_reply_say(const char *text, int fallback, unsigned generation);
 typedef struct {
     bool cloud;

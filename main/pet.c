@@ -52,7 +52,9 @@ static const char *const pinyin[COMMAND_COUNT] = {
 static const char *const wake_hint = "嗨乐鑫  ·  喂食 / 休息 / 摸摸头\n打开视频 / 打开音乐 / 打开文件管理器";
 static i2s_chan_handle_t s_rx;
 static atomic_uint scope, request;
-static atomic_bool tts_ready, worker_failed;
+static atomic_bool worker_failed;
+enum { SPEECH_IDLE, SPEECH_WAIT, SPEECH_TEXT, SPEECH_AUDIO };
+static atomic_int online_speech;
 static unsigned next_scope;
 static pet_profile_t profile;
 static pet_care_t care;
@@ -101,7 +103,8 @@ static esp_err_t mic_init(void)
     vTaskDelay(pdMS_TO_TICKS(50));
 
     i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan.dma_desc_num = 6;
+    // Four 25 ms buffers retain 100 ms of capture and release 6400 DMA bytes.
+    chan.dma_desc_num = 4;
     chan.dma_frame_num = 400;
     esp_err_t e = i2s_new_channel(&chan, NULL, &s_rx);
     if (e != ESP_OK) {
@@ -253,6 +256,17 @@ static void run_turn(void)
         if (atomic_load(&scope) == generation) {
             send_message(generation, error ? error : reply, error ? -1 : ONLINE_REPLY);
             ESP_LOGI(TAG, "%s turn %s", turn.cloud ? "Cloud" : "Gateway", error ? "failed" : "complete");
+            free((void *)turn.pcm);
+            turn.pcm=NULL;
+            if (!error && turn.cloud && music_bt_connected()) {
+                atomic_store(&online_speech,SPEECH_WAIT);
+                pet_wav_t wav;
+                bool played=pet_cloud_speech(reply,&wav) && pet_reply_cloud(wav,generation);
+                if (atomic_load(&scope)==generation)
+                    atomic_store(&online_speech,played?SPEECH_AUDIO:SPEECH_TEXT);
+                ESP_LOGI(TAG,"Cloud speech %s bytes=%u rate=%u",played?"queued":"unavailable",
+                         (unsigned)wav.size,wav.rate);
+            } else atomic_store(&online_speech,SPEECH_TEXT);
         }
     }
     finish_turn();
@@ -423,7 +437,6 @@ cleanup:
 static void voice_task(void *unused)
 {
     (void)unused;
-    atomic_store(&tts_ready, pet_tts_probe());
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         unsigned session = atomic_load(&scope);
@@ -727,9 +740,10 @@ static void gateway_click(lv_event_t *e)
     }
     if (pet_reply_playing()) return;
     if (atomic_load(&turn_busy)) {
-        set_status("正在对话，请稍等");
+        if (atomic_load(&online_speech)!=SPEECH_WAIT) set_status("正在对话，请稍等");
         return;
     }
+    atomic_store(&online_speech,SPEECH_IDLE);
     atomic_store(&request, REQUEST_GATEWAY);
 }
 
@@ -826,7 +840,6 @@ static void ui_update(lv_timer_t *timer)
         if (message.generation != generation) continue;
         if (message.action == ONLINE_REPLY) {
             set_status(message.text);
-            if (music_bt_connected()) xQueueOverwrite(speech, &message);
         } else if (message.action < 0) set_status(message.text);
         else if (message.action < PET_ACTION_COUNT) handle_care((pet_action_t)message.action, generation);
         else if (message.action < COMMAND_COUNT) {
@@ -839,8 +852,11 @@ static void ui_update(lv_timer_t *timer)
         }
     }
     char line[88];
-    snprintf(line, sizeof(line), "Wi-Fi %s  蓝牙 %s  TTS %s", settings_wifi_ready() ? "开" : "关",
-             music_bt_connected() ? "已连接" : "未连接", tts_ready ? "就绪" : "备用");
+    int state=atomic_load(&online_speech);
+    snprintf(line, sizeof(line), "Wi-Fi %s  蓝牙 %s  %s", settings_wifi_ready() ? "开" : "关",
+             music_bt_connected() ? "已连接" : "未连接",
+             state==SPEECH_WAIT?"云端合成中":state==SPEECH_TEXT?"仅文字":
+             state==SPEECH_AUDIO?"云端语音":"");
     if (strcmp(line, lv_label_get_text(radios))) lv_label_set_text(radios, line);
 }
 
@@ -935,6 +951,7 @@ void pet_open(void)
     lv_obj_move_foreground(page);
     atomic_store(&request, REQUEST_NONE);
     xQueueReset(speech);
+    atomic_store(&online_speech,SPEECH_IDLE);
     pet_reply_context(++next_scope);
     show_pose_until = 0;
     paint_pose(pet_care_idle_pose(&care));

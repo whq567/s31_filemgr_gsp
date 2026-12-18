@@ -15,7 +15,7 @@
 #define CONFIG_PATH "/sdcard/config/pet_cloud.txt"
 #define BOUNDARY "s31AudioForm7ac801"
 typedef struct { char url[256], model[96], key[256]; } endpoint_t;
-typedef struct { endpoint_t asr, chat; } config_t;
+typedef struct { endpoint_t asr, chat; char voice[32]; } config_t;
 
 const char *pet_cloud_prepare(bool *enabled)
 {
@@ -40,6 +40,10 @@ static bool load(config_t *cfg)
         if (!value || !value[1]) { ok=false; break; }
         *value++=0;
         if (strpbrk(value," \t")) { ok=false; break; }
+        if (!strcmp(line,"tts_voice") && strlen(value)<sizeof cfg->voice) {
+            strcpy(cfg->voice,value);
+            continue;
+        }
         endpoint_t *e=!strncmp(line,"asr_",4)? &cfg->asr :
                       !strncmp(line,"chat_",5)? &cfg->chat : NULL;
         if (!e) { ok=false; break; }
@@ -73,8 +77,10 @@ static bool write_all(esp_http_client_handle_t c,const void *buf,size_t n)
 
 // One TLS connection at a time. Stream PCM directly from the recording.
 static const char *post(const endpoint_t *e, const pet_turn_t *audio, const char *json,
-                        pet_stream_t *s)
+                        pet_stream_t *s, pet_wav_t *speech)
 {
+    const char *stage=audio?"asr":speech?"tts":"chat";
+    (void)stage;
     char auth[270], head[400];
     const char tail[]="\r\n--" BOUNDARY "--\r\n";
     unsigned char wav[44];
@@ -101,7 +107,7 @@ static const char *post(const endpoint_t *e, const pet_turn_t *audio, const char
         int code=0, flags=0;
         int err=esp_http_client_get_and_clear_last_tls_error(c,&code,&flags);
         ESP_LOGW("pet_cloud","%s connect err=%d tls=%d flags=%x internal_max=%u psram_max=%u",
-                 audio?"asr":"chat",err,code,(unsigned)flags,
+                 stage,err,code,(unsigned)flags,
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
         if (code==MBEDTLS_ERR_SSL_ALLOC_FAILED || code==-MBEDTLS_ERR_SSL_ALLOC_FAILED)
@@ -109,7 +115,7 @@ static const char *post(const endpoint_t *e, const pet_turn_t *audio, const char
         else if (flags) error="证书校验失败，请检查日期和时间";
         goto out;
     }
-    ESP_LOGI("pet_cloud","%s DMA free=%u largest=%u",audio?"asr":"chat",
+    ESP_LOGI("pet_cloud","%s DMA free=%u largest=%u",stage,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA));
     bool uploaded=audio ? write_all(c,head,strlen(head)) && write_all(c,wav,44) &&
@@ -122,7 +128,7 @@ static const char *post(const endpoint_t *e, const pet_turn_t *audio, const char
     error=audio?"等待转写响应失败":"等待对话响应失败";
     if (esp_http_client_fetch_headers(c)<0) goto out;
     int status=esp_http_client_get_status_code(c);
-    ESP_LOGI("pet_cloud","%s HTTP %d",audio?"asr":"chat",status);
+    ESP_LOGI("pet_cloud","%s HTTP %d",stage,status);
     if (status!=200) {
         if (status==401 || status==403) error=audio?"转写密钥或权限错误":"对话密钥或权限错误";
         else if (status==402 || status==429) error="请检查云端余额或限流";
@@ -131,6 +137,32 @@ static const char *post(const endpoint_t *e, const pet_turn_t *audio, const char
     }
     error="回复不完整，请重试";
     int64_t deadline=esp_timer_get_time()+35000000;
+    if (speech) {
+        const size_t limit=44100*2*16+4096;
+        size_t capacity=0;
+        while (esp_timer_get_time()<deadline) {
+            if (speech->size==capacity) {
+                if (capacity==limit) break;
+                capacity+=65536;
+                if (capacity>limit) capacity=limit;
+                uint8_t *data=heap_caps_realloc(speech->data,capacity,MALLOC_CAP_SPIRAM);
+                if (!data) break;
+                speech->data=data;
+            }
+            size_t room=capacity-speech->size;
+            int n=esp_http_client_read(c,(char *)speech->data+speech->size,room>4096?4096:room);
+            if (n<0) break;
+            speech->size+=n;
+            if (esp_http_client_is_complete_data_received(c)) {
+                if (pet_pcm_unpack(speech)) error=NULL;
+                break;
+            }
+            if (!n) break;
+        }
+        ESP_LOGI("pet_cloud","speech received=%u complete=%d",(unsigned)speech->size,
+                 esp_http_client_is_complete_data_received(c));
+        goto out;
+    }
     char block[512];
     while (esp_timer_get_time()<deadline) {
         int n=esp_http_client_read(c,block,sizeof block);
@@ -175,7 +207,7 @@ const char *pet_cloud_reply(const pet_turn_t *turn,const char *persona,char repl
     char *json=NULL;
     if (!cfg || !s) goto out;
     if (!load(cfg)) { error="请检查 pet_cloud.txt"; goto out; }
-    error=post(&cfg->asr,turn,NULL,s);
+    error=post(&cfg->asr,turn,NULL,s,NULL);
     if (error) goto out;
     asr=cJSON_Parse(s->line);
     const char *text=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(asr,"text"));
@@ -195,7 +227,7 @@ const char *pet_cloud_reply(const pet_turn_t *turn,const char *persona,char repl
     json=cJSON_PrintUnformatted(req);
     if (!json) goto out;
     memset(s,0,sizeof *s);
-    error=post(&cfg->chat,NULL,json,s);
+    error=post(&cfg->chat,NULL,json,s,NULL);
     if (!error) strcpy(reply,s->text);
 out:
     cJSON_free(json);
@@ -208,4 +240,38 @@ out:
         free(cfg);
     }
     return error;
+}
+
+bool pet_cloud_speech(const char *text,pet_wav_t *wav)
+{
+    *wav=(pet_wav_t){0};
+    config_t cfg={0};
+    cJSON *req=NULL;
+    char *json=NULL;
+    bool ok=false;
+    // Never forward a custom provider's credential to another host.
+    if (!load(&cfg) || strcmp(cfg.asr.url,"https://api.siliconflow.cn/v1/audio/transcriptions") ||
+        !strcmp(cfg.voice,"off")) goto out;
+    strcpy(cfg.asr.url,"https://api.siliconflow.cn/v1/audio/speech");
+    const char *model="FunAudioLLM/CosyVoice2-0.5B";
+    char voice[96];
+    snprintf(voice,sizeof voice,"%s:%s",model,*cfg.voice?cfg.voice:"diana");
+    req=cJSON_CreateObject();
+    if (!req || !cJSON_AddStringToObject(req,"model",model) ||
+        !cJSON_AddStringToObject(req,"input",text) ||
+        !cJSON_AddStringToObject(req,"voice",voice) ||
+        !cJSON_AddStringToObject(req,"response_format","pcm") ||
+        !cJSON_AddNumberToObject(req,"sample_rate",24000)) goto out;
+    json=cJSON_PrintUnformatted(req);
+    ok=json && !post(&cfg.asr,NULL,json,NULL,wav);
+out:
+    cJSON_free(json);
+    cJSON_Delete(req);
+    volatile unsigned char *p=(volatile unsigned char *)&cfg;
+    for (size_t i=0;i<sizeof cfg;i++) p[i]=0;
+    if (!ok) {
+        free(wav->data);
+        *wav=(pet_wav_t){0};
+    }
+    return ok;
 }
