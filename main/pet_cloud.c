@@ -1,0 +1,189 @@
+#include "pet_stream.h"
+#include "app_resource.h"
+#include "cJSON.h"
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define CONFIG_PATH "/sdcard/config/pet_cloud.txt"
+#define BOUNDARY "s31AudioForm7ac801"
+typedef struct { char url[256], model[96], key[256]; } endpoint_t;
+typedef struct { endpoint_t asr, chat; } config_t;
+
+const char *pet_cloud_prepare(bool *enabled)
+{
+    *enabled=false;
+    FILE *f=resource_open(CONFIG_PATH);
+    if (!f) return errno==ENOENT ? NULL : "无法读取云端配置";
+    fclose(f);
+    *enabled=true;
+    return time(NULL)<1704067200 ? "请先联网校时或手动校时" : NULL;
+}
+
+static bool load(config_t *cfg)
+{
+    FILE *f=resource_open(CONFIG_PATH);
+    if (!f) return false;
+    char line[300];
+    bool ok=true;
+    while (fgets(line,sizeof line,f)) {
+        line[strcspn(line,"\r\n")]=0;
+        if (!*line || *line=='#') continue;
+        char *value=strchr(line,'=');
+        if (!value || !value[1]) { ok=false; break; }
+        *value++=0;
+        if (strpbrk(value," \t")) { ok=false; break; }
+        endpoint_t *e=!strncmp(line,"asr_",4)? &cfg->asr :
+                      !strncmp(line,"chat_",5)? &cfg->chat : NULL;
+        if (!e) { ok=false; break; }
+        char *name=strchr(line,'_')+1;
+        if (!strcmp(name,"url") && !strncmp(value,"https://",8) && strlen(value)<sizeof e->url)
+            strcpy(e->url,value);
+        else if (!strcmp(name,"model") && strlen(value)<sizeof e->model)
+            strcpy(e->model,value);
+        else if (!strcmp(name,"key") && strlen(value)<sizeof e->key)
+            strcpy(e->key,value);
+        else { ok=false; break; }
+    }
+    ok=ok && !ferror(f);
+    fclose(f);
+    return ok && *cfg->asr.url && *cfg->asr.key && *cfg->asr.model &&
+           *cfg->chat.url && *cfg->chat.key && *cfg->chat.model;
+}
+
+static bool write_all(esp_http_client_handle_t c,const void *buf,size_t n)
+{
+    const char *p=buf;
+    while (n) {
+        int sent=esp_http_client_write(c,p,n>4096?4096:n);
+        if (sent<=0) return false;
+        n-=sent;
+        p+=sent;
+    }
+    return true;
+}
+
+// One TLS connection at a time. Stream PCM directly from the recording.
+static const char *post(const endpoint_t *e, const pet_turn_t *audio, const char *json,
+                        pet_stream_t *s)
+{
+    char auth[270], head[400];
+    const char tail[]="\r\n--" BOUNDARY "--\r\n";
+    unsigned char wav[44];
+    size_t bytes=0, size;
+    if (audio) {
+        bytes=audio->frames*2;
+        pet_wav_header(wav,bytes);
+        snprintf(head,sizeof head,"--" BOUNDARY "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n%s"
+                 "\r\n--" BOUNDARY "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\""
+                 "\r\nContent-Type: audio/wav\r\n\r\n",e->model);
+        size=strlen(head)+44+bytes+strlen(tail);
+    } else size=strlen(json);
+    esp_http_client_config_t config={
+        .url=e->url,.method=HTTP_METHOD_POST,.crt_bundle_attach=esp_crt_bundle_attach,
+        .disable_auto_redirect=true,.timeout_ms=18000,
+    };
+    esp_http_client_handle_t c=esp_http_client_init(&config);
+    if (!c) return "请检查云端地址或内存";
+    const char *error=audio?"转写连接失败，请检查网络与时间":"模型连接失败，请检查网络与时间";
+    snprintf(auth,sizeof auth,"Bearer %s",e->key);
+    if (esp_http_client_set_header(c,"Authorization",auth)!=ESP_OK ||
+        esp_http_client_set_header(c,"Content-Type",audio?"multipart/form-data; boundary=" BOUNDARY:"application/json")!=ESP_OK ||
+        esp_http_client_open(c,size)!=ESP_OK) goto out;
+    if (audio) {
+        if (!write_all(c,head,strlen(head)) || !write_all(c,wav,44) ||
+            !write_all(c,audio->pcm,bytes) || !write_all(c,tail,strlen(tail))) goto out;
+    } else if (!write_all(c,json,size)) goto out;
+    if (esp_http_client_fetch_headers(c)<0) goto out;
+    int status=esp_http_client_get_status_code(c);
+    if (status!=200) {
+        if (status==401 || status==403) error=audio?"转写密钥或权限错误":"对话密钥或权限错误";
+        else if (status==402 || status==429) error="请检查云端余额或限流";
+        else error=audio?"转写失败，请检查地址和模型":"对话失败，请检查地址和模型";
+        goto out;
+    }
+    error="回复不完整，请重试";
+    int64_t deadline=esp_timer_get_time()+35000000;
+    char block[512];
+    while (esp_timer_get_time()<deadline) {
+        int n=esp_http_client_read(c,block,sizeof block);
+        if (n<0) break;
+        if (audio) {
+            if (s->used+n>=sizeof s->line) break;
+            memcpy(s->line+s->used,block,n);
+            s->used+=n;
+            if (esp_http_client_is_complete_data_received(c)) {
+                s->line[s->used]=0;
+                error=NULL;
+                break;
+            }
+        } else {
+            pet_stream_feed(s,block,n);
+            if (s->failed) break;
+            if (s->done) {
+                if (s->length) error=NULL;
+                break;
+            }
+        }
+        if (!n) break;
+    }
+out:
+    esp_http_client_cleanup(c);
+    return error;
+}
+
+static bool add_message(cJSON *messages,const char *role,const char *text)
+{
+    cJSON *m=cJSON_CreateObject();
+    if (!cJSON_AddItemToArray(messages,m)) { cJSON_Delete(m); return false; }
+    return cJSON_AddStringToObject(m,"role",role) && cJSON_AddStringToObject(m,"content",text);
+}
+
+const char *pet_cloud_reply(const pet_turn_t *turn,const char *persona,char reply[PET_REPLY_TEXT])
+{
+    config_t *cfg=heap_caps_calloc(1,sizeof *cfg,MALLOC_CAP_SPIRAM);
+    pet_stream_t *s=heap_caps_calloc(1,sizeof *s,MALLOC_CAP_SPIRAM);
+    const char *error="内存不足，请稍后再试";
+    cJSON *asr=NULL,*req=NULL;
+    char *json=NULL;
+    if (!cfg || !s) goto out;
+    if (!load(cfg)) { error="请检查 pet_cloud.txt"; goto out; }
+    error=post(&cfg->asr,turn,NULL,s);
+    if (error) goto out;
+    asr=cJSON_Parse(s->line);
+    const char *text=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(asr,"text"));
+    if (!text || !text[strspn(text," \r\n\t")]) { error="没有听清，请再说一次"; goto out; }
+    error="内存不足，请稍后再试";
+    char prompt[640];
+    snprintf(prompt,sizeof prompt,"%s 请只用一句二十五字以内的口语中文回答，不用表情或特殊符号。",persona);
+    req=cJSON_CreateObject();
+    cJSON *messages=cJSON_AddArrayToObject(req,"messages");
+    if (!messages || !cJSON_AddStringToObject(req,"model",cfg->chat.model) ||
+        !cJSON_AddBoolToObject(req,"stream",true) ||
+        !add_message(messages,"system",prompt) || !add_message(messages,"user",text)) goto out;
+    if (!strncmp(cfg->chat.url,"https://api.deepseek.com/",25)) {
+        cJSON *thinking=cJSON_AddObjectToObject(req,"thinking");
+        if (!thinking || !cJSON_AddStringToObject(thinking,"type","disabled")) goto out;
+    }
+    json=cJSON_PrintUnformatted(req);
+    if (!json) goto out;
+    memset(s,0,sizeof *s);
+    error=post(&cfg->chat,NULL,json,s);
+    if (!error) strcpy(reply,s->text);
+out:
+    cJSON_free(json);
+    cJSON_Delete(req);
+    cJSON_Delete(asr);
+    free(s);
+    if (cfg) {
+        volatile unsigned char *p=(volatile unsigned char *)cfg;
+        for (size_t i=0;i<sizeof *cfg;i++) p[i]=0;
+        free(cfg);
+    }
+    return error;
+}

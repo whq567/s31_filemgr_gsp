@@ -4,7 +4,8 @@ idf_component_register(SRCS "main.c" "filemgr.c" "settings.c" "home.c" "music_pl
                     REQUIRES esp_lcd fatfs vfs esp_driver_sdmmc sdmmc esp_driver_gpio
                              esp_lcd_touch_cst820 esp_driver_jpeg esp_driver_ppa esp_driver_tsens
                              esp_wifi esp_netif esp_event nvs_flash bt esp_audio_codec
-                    PRIV_REQUIRES driver esp_driver_i2s esp_http_client esp-sr espressif__cjson esp_app_format)
+                    PRIV_REQUIRES driver esp_driver_i2s esp_http_client esp-sr espressif__cjson esp_app_format mbedtls)
+target_sources(${COMPONENT_LIB} PRIVATE pet_cloud.c pet_stream.c)
 
 target_sources(${COMPONENT_LIB} PRIVATE prompt_store.c sys_diag.c app_router.c apps.c app_resource.c)
 target_sources(${COMPONENT_LIB} PRIVATE sensors.c sensor_ui.c shake.c)

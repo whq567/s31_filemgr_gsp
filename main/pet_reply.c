@@ -265,8 +265,14 @@ const char *pet_gateway_prepare(pet_turn_t *turn, unsigned generation)
     if (!settings_wifi_ready() || !sta || esp_netif_get_ip_info(sta, &ip) != ESP_OK || !ip.ip.addr)
         return "请先连接无线网络";
     turn->url[0] = turn->token[0] = 0;
+    const char *error = pet_cloud_prepare(&turn->cloud);
+    if (error || turn->cloud) {
+        turn->generation = generation;
+        turn->session[0] = 0;
+        return error;
+    }
     if (!gateway_config(turn->url, turn->token)) return "请检查配置 pet_gateway.txt";
-    if (turn->generation != generation) {
+    if (turn->generation != generation || !turn->session[0]) {
         turn->generation = generation;
         snprintf(turn->session, sizeof(turn->session), "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
     }

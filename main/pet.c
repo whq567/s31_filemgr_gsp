@@ -248,10 +248,11 @@ static void gateway_task(void *unused)
     const unsigned generation = turn.generation;
     if (atomic_load(&scope) == generation) {
         char reply[PET_REPLY_TEXT];
-        const char *error = pet_gateway_reply(&turn, reply);
+        const char *error = turn.cloud ? pet_cloud_reply(&turn, profile.persona, reply)
+                                       : pet_gateway_reply(&turn, reply);
         if (atomic_load(&scope) == generation) {
             send_message(generation, error ? error : reply, error ? -1 : ONLINE_REPLY);
-            ESP_LOGI(TAG, "Gateway turn %s", error ? "failed" : "complete");
+            ESP_LOGI(TAG, "%s turn %s", turn.cloud ? "Cloud" : "Gateway", error ? "failed" : "complete");
         }
     }
     finish_turn();
@@ -321,7 +322,7 @@ static void voice_session(unsigned session)
             recorded = 0;
             r.listening = false;
             r.afe->disable_wakenet(r.afe_data);
-            send_message(generation, "请说话，录音四秒", -1);
+            send_message(generation, turn.cloud ? "云端对话，请说话，录音四秒" : "请说话，录音四秒", -1);
         } else if (requested == REQUEST_LISTEN && !gateway) {
             r.listening = true;
             r.used = 0;
@@ -348,8 +349,8 @@ static void voice_session(unsigned session)
             recording = NULL;
             turn.frames = recorded;
             if (atomic_load(&scope) == generation) {
-                send_message(generation, "正在等待电脑回复", -1);
-                if (xTaskCreate(gateway_task, "pet_gateway", 8192, NULL, 3, NULL) != pdPASS) {
+                send_message(generation, turn.cloud ? "正在等待云端回复" : "正在等待电脑回复", -1);
+                if (xTaskCreate(gateway_task, "pet_gateway", turn.cloud ? 16384 : 8192, NULL, 3, NULL) != pdPASS) {
                     finish_turn();
                     send_message(generation, "内存不足，请稍后再试", -1);
                 }
