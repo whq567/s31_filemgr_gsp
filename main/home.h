@@ -1,0 +1,19 @@
+#pragma once
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** 创建桌面（主界面），需在 LVGL 上下文、持有 LVGL 锁时调用 */
+void home_init(void);
+void home_show_about(void);
+
+/** 显示桌面（隐藏文件管理器） */
+void home_show(void);
+
+/** 隐藏桌面（启动应用时调用） */
+void home_hide(void);
+
+#ifdef __cplusplus
+}
+#endif

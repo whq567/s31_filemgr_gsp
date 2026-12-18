@@ -1,0 +1,1351 @@
+/*
+ * 设置系统（下拉呼出）
+ *
+ * 交互：
+ *   - 从屏幕顶部（<40px）向下滑动 >60px → 呼出快捷设置面板
+ *   - 面板内：亮度 / 音量 / 系统设置 / Wi-Fi 和蓝牙开关
+ *
+ * 说明：
+ *   - Wi-Fi 使用 STA 模式扫描 + 连接
+ *   - 蓝牙使用经典蓝牙 (BR/EDR) 做设备发现和 A2DP 音频输出
+ *   - 所有 LVGL 操作在 LVGL 上下文里执行；跨线程（Wi-Fi/BT 事件）会先加锁
+ */
+
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "esp_log.h"
+#include "esp_err.h"
+
+#include "esp_wifi.h"
+#include "esp_netif.h"
+#include "esp_event.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "esp_check.h"
+#include <stdatomic.h>
+
+#include "esp_bt.h"
+#include "esp_bt_main.h"
+#include "esp_gap_bt_api.h"
+#include "esp_spp_api.h"
+#include "esp_bt_device.h"
+
+#include "lvgl.h"
+#include "settings.h"
+#include "theme_ui.h"
+#include "home.h"
+#include "appcfg.h"
+#include "filemgr.h"
+#include "music_bt.h"
+#include "music_player.h"
+
+static const char *TAG = "settings";
+
+#include "esp_heap_caps.h"
+static void settings_log_mem(const char *tag)
+{
+    ESP_LOGI(TAG, "%s: internal=%uKB largest=%uKB psram=%.1fMB",
+             tag,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+             (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / (1024.0 * 1024.0));
+}
+
+LV_FONT_DECLARE(cjk_font_24);
+
+extern bool example_lvgl_lock(int timeout_ms);
+extern void example_lvgl_unlock(void);
+extern void app_set_brightness(int percent);
+extern int app_get_brightness(void);
+
+/* 颜色 */
+#define C_PANEL   lv_color_hex(0x141a22)
+#define C_TEXT    lv_color_hex(0xe6edf3)
+#define C_MUTED   lv_color_hex(0x8b949e)
+#define C_ACCENT  lv_color_hex(0x2f81f7)
+#define C_BTN     lv_color_hex(0x21262d)
+#define C_GREEN   lv_color_hex(0x238636)
+#define C_RED     lv_color_hex(0xb62324)
+
+/* 状态 */
+static lv_obj_t *s_quick = NULL;
+static lv_obj_t *s_system = NULL;
+static lv_obj_t *s_wifi_page = NULL;
+static lv_obj_t *s_bt_page = NULL;
+static lv_obj_t *s_wifi_list = NULL;
+static lv_obj_t *s_wifi_stat_lbl = NULL;
+static lv_obj_t *s_bt_list = NULL;
+static lv_obj_t *s_bt_stat_lbl = NULL;
+static lv_obj_t *s_bright_lbl = NULL;
+static lv_obj_t *s_vol_lbl = NULL;
+static lv_obj_t *s_input = NULL;
+static lv_obj_t *s_input_ta = NULL;
+static void (*s_input_cb)(const char *) = NULL;
+
+/* ---------------- 通用 UI 工具 ---------------- */
+static void set_cjk(lv_obj_t *o)
+{
+    if (!o) {
+        return;
+    }
+    lv_obj_set_style_text_font(o, &cjk_font_24, 0);
+    uint32_t n = lv_obj_get_child_cnt(o);
+    for (uint32_t i = 0; i < n; i++) {
+        set_cjk(lv_obj_get_child(o, i));
+    }
+}
+
+static lv_obj_t *mk_btn(lv_obj_t *parent, const char *txt, int w, int h, lv_color_t color)
+{
+    lv_obj_t *b = lv_btn_create(parent);
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_style_bg_color(b, color, 0);
+    lv_obj_set_style_radius(b, 10, 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_center(l);
+    return b;
+}
+
+/* 所有开关请求交给同一任务，避免同时初始化 Wi-Fi 和蓝牙。
+ * LVGL 独占按钮指针及 busy。任务通过原子变量返回驱动状态和完成消息。 */
+enum { RADIO_WIFI, RADIO_BT, RADIO_COUNT };
+typedef struct {
+    const char *key;
+    atomic_bool on, done;
+    bool busy, target, remember, failed, save_failed;
+    lv_obj_t *quick, *power, *scan;
+} radio_t;
+static radio_t s_radio[RADIO_COUNT] = {
+    [RADIO_WIFI] = {.key = "wifi"},
+    [RADIO_BT] = {.key = "bt"},
+};
+static TaskHandle_t s_radio_task;
+static atomic_bool s_scan_done;
+static bool s_scanning;
+static void radio_refresh(int id);
+static void radio_click(lv_event_t *e);
+
+static void radio_add_button(int id, lv_obj_t *page, lv_obj_t *scan)
+{
+    radio_t *r = &s_radio[id];
+    r->scan = scan;
+    r->power = mk_btn(page, "", 134, 42, C_BTN);
+    lv_obj_align(r->power, LV_ALIGN_TOP_RIGHT, -104, 0);
+    lv_obj_add_event_cb(r->power, radio_click, LV_EVENT_CLICKED, (void *)(intptr_t)id);
+    radio_refresh(id);
+}
+
+static void overlay_close(void)
+{
+    if (s_quick) {
+        lv_obj_del(s_quick);
+        s_quick = NULL;
+        s_radio[RADIO_WIFI].quick = s_radio[RADIO_BT].quick = NULL;
+        s_vol_lbl = NULL;
+        s_bright_lbl = NULL;
+    }
+}
+
+static void backdrop_cb(lv_event_t *e)
+{
+    (void)e;
+    overlay_close();
+}
+
+/* ---------------- 输入对话框（键盘） ---------------- */
+static void input_kb_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_READY) {
+        const char *txt = lv_textarea_get_text(s_input_ta);
+        char *copy = strdup(txt ? txt : "");
+        void (*cb)(const char *) = s_input_cb;
+        if (s_input) {
+            lv_obj_del(s_input);
+            s_input = NULL;
+            s_input_ta = NULL;
+        }
+        if (cb) {
+            cb(copy);
+        }
+        free(copy);
+    } else if (code == LV_EVENT_CANCEL) {
+        if (s_input) {
+            lv_obj_del(s_input);
+            s_input = NULL;
+            s_input_ta = NULL;
+        }
+    }
+}
+
+static void input_btn_cb(lv_event_t *e)
+{
+    lv_obj_t *b = lv_event_get_target(e);
+    const char *txt = lv_label_get_text(lv_obj_get_child(b, 0));
+    if (strcmp(txt, "确定") == 0) {
+        const char *t = lv_textarea_get_text(s_input_ta);
+        char *copy = strdup(t ? t : "");
+        void (*cb)(const char *) = s_input_cb;
+        if (s_input) {
+            lv_obj_del(s_input);
+            s_input = NULL;
+            s_input_ta = NULL;
+        }
+        if (cb) {
+            cb(copy);
+        }
+        free(copy);
+    } else {
+        if (s_input) {
+            lv_obj_del(s_input);
+            s_input = NULL;
+            s_input_ta = NULL;
+        }
+    }
+}
+
+static void settings_input(const char *title, const char *initial, void (*cb)(const char *))
+{
+    s_input_cb = cb;
+    s_input = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_input, 460, 460);
+    lv_obj_set_pos(s_input, 0, 0);
+    lv_obj_set_style_bg_color(s_input, lv_color_hex(0x0d1117), 0);
+    lv_obj_set_style_border_width(s_input, 0, 0);
+    lv_obj_set_style_radius(s_input, 0, 0);
+    lv_obj_set_style_pad_all(s_input, 6, 0);
+
+    lv_obj_t *t = lv_label_create(s_input);
+    lv_label_set_text(t, title);
+    lv_obj_set_style_text_color(t, C_ACCENT, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_LEFT, 4, 0);
+
+    s_input_ta = lv_textarea_create(s_input);
+    lv_obj_set_size(s_input_ta, 440, 56);
+    lv_obj_align(s_input_ta, LV_ALIGN_TOP_MID, 0, 36);
+    lv_textarea_set_one_line(s_input_ta, true);
+    lv_textarea_set_text(s_input_ta, initial ? initial : "");
+
+    lv_obj_t *ok = mk_btn(s_input, "确定", 120, 50, C_GREEN);
+    lv_obj_align(ok, LV_ALIGN_TOP_LEFT, 10, 104);
+    lv_obj_add_event_cb(ok, input_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *cancel = mk_btn(s_input, "取消", 120, 50, C_BTN);
+    lv_obj_align(cancel, LV_ALIGN_TOP_RIGHT, -10, 104);
+    lv_obj_add_event_cb(cancel, input_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *kb = lv_keyboard_create(s_input);
+    lv_obj_set_size(kb, 456, 290);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_textarea(kb, s_input_ta);
+    lv_obj_add_event_cb(kb, input_kb_cb, LV_EVENT_READY, NULL);
+    lv_obj_add_event_cb(kb, input_kb_cb, LV_EVENT_CANCEL, NULL);
+
+    set_cjk(s_input);
+    lv_obj_set_style_text_font(kb, &lv_font_montserrat_16, 0);
+}
+
+
+/* ================= TF 卡配置持久化 ================= */
+#define CFG_DIR    "/sdcard/config"
+#define WIFI_CFG   CFG_DIR "/wifi.txt"
+#define BT_CFG     CFG_DIR "/bt.txt"
+
+static char s_saved_ssid[33];
+static char s_saved_pass[65];
+static char s_saved_bt_addr[20];
+static char s_saved_bt_name[64];
+static bool s_have_wifi_cfg = false;
+static bool s_have_bt_cfg = false;
+
+
+static void cfg_trim(char *s)
+{
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) {
+        s[--n] = 0;
+    }
+}
+
+static void bdaddr_str(char *out, size_t len, const esp_bd_addr_t bda)
+{
+    snprintf(out, len, "%02X:%02X:%02X:%02X:%02X:%02X",
+             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+static void cfg_save_wifi(const char *ssid, const char *pass)
+{
+    mkdir(CFG_DIR, 0777);
+    FILE *f = fopen(WIFI_CFG, "w");
+    if (!f) {
+        ESP_LOGW(TAG, "无法写 %s", WIFI_CFG);
+        return;
+    }
+    fprintf(f, "ssid=%s\npass=%s\n", ssid, pass ? pass : "");
+    fclose(f);
+    ESP_LOGI(TAG, "Wi-Fi 配置已保存: %s", WIFI_CFG);
+}
+
+static void cfg_save_bt(const char *addr, const char *name)
+{
+    mkdir(CFG_DIR, 0777);
+    FILE *f = fopen(BT_CFG, "w");
+    if (!f) {
+        ESP_LOGW(TAG, "无法写 %s", BT_CFG);
+        return;
+    }
+    fprintf(f, "addr=%s\nname=%s\n", addr, name ? name : "");
+    fclose(f);
+    ESP_LOGI(TAG, "蓝牙配置已保存: %s (%s)", addr, name ? name : "");
+}
+
+static void cfg_load(void)
+{
+    s_have_wifi_cfg = false;
+    s_have_bt_cfg = false;
+    s_saved_ssid[0] = 0;
+    s_saved_pass[0] = 0;
+    s_saved_bt_addr[0] = 0;
+    s_saved_bt_name[0] = 0;
+
+    FILE *f = fopen(WIFI_CFG, "r");
+    if (f) {
+        char line[192];
+        while (fgets(line, sizeof(line), f)) {
+            cfg_trim(line);
+            if (strncmp(line, "ssid=", 5) == 0) {
+                snprintf(s_saved_ssid, sizeof(s_saved_ssid), "%.32s", line + 5);
+            } else if (strncmp(line, "pass=", 5) == 0) {
+                snprintf(s_saved_pass, sizeof(s_saved_pass), "%.64s", line + 5);
+            }
+        }
+        fclose(f);
+        s_have_wifi_cfg = (s_saved_ssid[0] != 0);
+    }
+
+    f = fopen(BT_CFG, "r");
+    if (f) {
+        char line[192];
+        while (fgets(line, sizeof(line), f)) {
+            cfg_trim(line);
+            if (strncmp(line, "addr=", 5) == 0) {
+                snprintf(s_saved_bt_addr, sizeof(s_saved_bt_addr), "%.19s", line + 5);
+            } else if (strncmp(line, "name=", 5) == 0) {
+                snprintf(s_saved_bt_name, sizeof(s_saved_bt_name), "%.63s", line + 5);
+            }
+        }
+        fclose(f);
+        s_have_bt_cfg = (s_saved_bt_addr[0] != 0);
+    }
+
+    ESP_LOGI(TAG, "配置载入: wifi=%s bt=%s",
+             s_have_wifi_cfg ? s_saved_ssid : "无",
+             s_have_bt_cfg ? s_saved_bt_addr : "无");
+}
+
+/* ================= Wi-Fi ================= */
+#define MAX_AP   20
+static wifi_ap_record_t s_aps[MAX_AP];
+static int s_ap_cnt = 0;
+static bool s_wifi_inited = false;
+static bool s_wifi_events_ready;
+static atomic_bool s_sta_stopped;
+
+static void wifi_set_status(const char *txt)
+{
+    if (example_lvgl_lock(50)) {
+        if (s_wifi_stat_lbl && settings_wifi_ready() && !s_radio[RADIO_WIFI].busy)
+            lv_label_set_text(s_wifi_stat_lbl, txt);
+        example_lvgl_unlock();
+    }
+}
+
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)data;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
+        atomic_store(&s_sta_stopped, true);
+        return;
+    }
+    if (!settings_wifi_ready()) return;
+    if (base == WIFI_EVENT) {
+        if (id == WIFI_EVENT_SCAN_DONE) {
+            s_scan_done = true;
+            return;
+        }
+        if (id == WIFI_EVENT_STA_CONNECTED) {
+            wifi_set_status("已连接");
+        } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            wifi_set_status("未连接 / 连接失败");
+        }
+    } else if (base == IP_EVENT) {
+        if (id == IP_EVENT_STA_GOT_IP) {
+            wifi_set_status("已连接（已获取 IP）");
+            wifi_config_t wc = {0};
+            if (esp_wifi_get_config(WIFI_IF_STA, &wc) == ESP_OK && wc.sta.ssid[0]) {
+                snprintf(s_saved_ssid, sizeof(s_saved_ssid), "%.32s", (char *)wc.sta.ssid);
+                snprintf(s_saved_pass, sizeof(s_saved_pass), "%.64s", (char *)wc.sta.password);
+                s_have_wifi_cfg = true;
+                cfg_save_wifi(s_saved_ssid, s_saved_pass);
+            }
+        }
+    }
+}
+
+static esp_err_t wifi_power(bool on)
+{
+    static esp_netif_t *sta;
+    if (!on) {
+        s_radio[RADIO_WIFI].on = false;
+        atomic_store(&s_sta_stopped, false);
+        esp_wifi_scan_stop();
+        // esp_wifi_stop disconnects the station. Avoid queueing a second disconnect.
+        esp_err_t err = esp_wifi_stop();
+        s_scan_done = false;
+        if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED && err != ESP_ERR_WIFI_NOT_INIT) {
+            s_radio[RADIO_WIFI].on = true;
+            return err;
+        }
+        // Keep the STA netif and event handlers, release driver buffers and task.
+        if (!s_wifi_inited) return ESP_OK;
+        // Wait for the station's default netif stop handler before driver teardown.
+        if (err == ESP_OK) {
+            for (int i = 0; i < 50 && !atomic_load(&s_sta_stopped); ++i)
+                vTaskDelay(pdMS_TO_TICKS(10));
+            if (!atomic_load(&s_sta_stopped)) {
+                ESP_LOGW(TAG, "STA stop event pending, retaining stopped driver");
+                return ESP_OK;
+            }
+        }
+        err = esp_wifi_deinit();
+        if (err == ESP_OK || err == ESP_ERR_WIFI_NOT_INIT) {
+            s_wifi_inited = false;
+            return ESP_OK;
+        }
+        return err;
+    }
+
+    if (!sta) {
+        esp_err_t err = esp_netif_init();
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+        err = esp_event_loop_create_default();
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+        sta = esp_netif_create_default_wifi_sta();
+        if (!sta) return ESP_ERR_NO_MEM;
+    }
+    if (!s_wifi_inited) {
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "wifi init");
+        s_wifi_inited = true;
+    }
+    if (!s_wifi_events_ready) {
+        ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL), TAG, "Wi-Fi events");
+        ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL), TAG, "IP events");
+        s_wifi_events_ready = true;
+    }
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi mode");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start");
+    s_radio[RADIO_WIFI].on = true;
+    if (s_have_wifi_cfg) {
+        wifi_config_t wc = {0};
+        memcpy(wc.sta.ssid, s_saved_ssid, sizeof(wc.sta.ssid));
+        memcpy(wc.sta.password, s_saved_pass, sizeof(wc.sta.password));
+        if (esp_wifi_set_config(WIFI_IF_STA, &wc) != ESP_OK || esp_wifi_connect() != ESP_OK)
+            ESP_LOGW(TAG, "Wi-Fi 自动连接失败");
+    }
+    return ESP_OK;
+}
+
+static void wifi_connect_cb(const char *password)
+{
+    if (!s_wifi_list || !settings_wifi_ready() || s_radio[RADIO_WIFI].busy) {
+        return;
+    }
+    /* 用当前选中的 AP */
+    int idx = (int)(intptr_t)lv_obj_get_user_data(s_wifi_list);
+    if (idx < 0 || idx >= s_ap_cnt) {
+        return;
+    }
+    wifi_config_t wc = {0};
+    snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%s", (char *)s_aps[idx].ssid);
+    snprintf((char *)wc.sta.password, sizeof(wc.sta.password), "%s", password);
+    esp_wifi_set_config(WIFI_IF_STA, &wc);
+    esp_wifi_connect();
+    lv_label_set_text(s_wifi_stat_lbl, "连接中...");
+    ESP_LOGI(TAG, "连接 Wi-Fi: %s", (char *)s_aps[idx].ssid);
+}
+
+static void wifi_row_cb(lv_event_t *e)
+{
+    lv_obj_t *b = lv_event_get_target(e);
+    int idx = (int)(intptr_t)lv_obj_get_user_data(b);
+    if (idx < 0 || idx >= s_ap_cnt) {
+        return;
+    }
+    lv_obj_set_user_data(s_wifi_list, (void *)(intptr_t)idx);
+    char title[80];
+    snprintf(title, sizeof(title), "连接 %s", (char *)s_aps[idx].ssid);
+    settings_input(title, "", wifi_connect_cb);
+}
+
+static void wifi_scan_and_show(void)
+{
+    radio_t *r = &s_radio[RADIO_WIFI];
+    if (!s_wifi_list || !r->on || r->busy || s_scanning) return;
+    lv_obj_clean(s_wifi_list);
+    s_ap_cnt = 0;
+    s_scan_done = false;
+    s_scanning = esp_wifi_scan_start(NULL, false) == ESP_OK;
+    if (s_scanning) lv_obj_add_state(r->scan, LV_STATE_DISABLED);
+    lv_label_set_text(s_wifi_stat_lbl, s_scanning ? "扫描中..." : "请稍后再扫描");
+}
+
+static void wifi_scan_finish(void)
+{
+    radio_t *r = &s_radio[RADIO_WIFI];
+    if (!s_scanning || r->busy || !r->on) return;
+    s_scanning = false;
+    uint16_t n = MAX_AP;
+    esp_err_t err = esp_wifi_scan_get_ap_records(&n, s_aps);
+    ESP_LOGI(TAG, "Wi-Fi scan %s count=%u", esp_err_to_name(err), err == ESP_OK ? (unsigned)n : 0U);
+    if (!s_wifi_list) return;
+    lv_obj_clear_state(r->scan, LV_STATE_DISABLED);
+    if (err != ESP_OK) {
+        lv_label_set_text(s_wifi_stat_lbl, "扫描失败");
+        return;
+    }
+    s_ap_cnt = n;
+    for (int i = 0; i < s_ap_cnt; i++) {
+        char txt[128];
+        snprintf(txt, sizeof(txt), "%s    %d dBm%s",
+                 (char *)s_aps[i].ssid, s_aps[i].rssi,
+                 (s_aps[i].authmode == WIFI_AUTH_OPEN) ? "" : "（加密）");
+        lv_obj_t *b = mk_btn(s_wifi_list, txt, 440, 56, C_BTN);
+        lv_obj_set_user_data(b, (void *)(intptr_t)i);
+        lv_obj_add_event_cb(b, wifi_row_cb, LV_EVENT_CLICKED, NULL);
+    }
+    char st[64];
+    snprintf(st, sizeof(st), "找到 %d 个网络", s_ap_cnt);
+    lv_label_set_text(s_wifi_stat_lbl, st);
+    set_cjk(s_wifi_list);
+}
+
+static void wifi_close_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_wifi_page) {
+        lv_obj_del(s_wifi_page);
+        s_wifi_page = NULL;
+        s_wifi_list = NULL;
+        s_wifi_stat_lbl = NULL;
+        s_radio[RADIO_WIFI].scan = s_radio[RADIO_WIFI].power = NULL;
+    }
+}
+
+static void wifi_scan_cb(lv_event_t *e)
+{
+    (void)e;
+    wifi_scan_and_show();
+}
+
+static void wifi_page_show(void)
+{
+    overlay_close();
+    if (s_wifi_page) return;
+    s_wifi_page = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_wifi_page, 460, 460);
+    lv_obj_set_pos(s_wifi_page, 0, 0);
+    lv_obj_set_style_bg_color(s_wifi_page, C_PANEL, 0);
+    lv_obj_set_style_border_width(s_wifi_page, 0, 0);
+    lv_obj_set_style_radius(s_wifi_page, 0, 0);
+    lv_obj_set_style_pad_all(s_wifi_page, 4, 0);
+    lv_obj_clear_flag(s_wifi_page, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = lv_label_create(s_wifi_page);
+    lv_label_set_text(title, "无线网络");
+    lv_obj_set_style_text_color(title, C_ACCENT, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 8, 4);
+
+    lv_obj_t *close = mk_btn(s_wifi_page, "返回", 90, 44, C_BTN);
+    lv_obj_align(close, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_add_event_cb(close, wifi_close_cb, LV_EVENT_CLICKED, NULL);
+
+    s_wifi_stat_lbl = lv_label_create(s_wifi_page);
+    lv_label_set_text(s_wifi_stat_lbl, "正在初始化...");
+    lv_obj_set_style_text_color(s_wifi_stat_lbl, C_MUTED, 0);
+    lv_obj_align(s_wifi_stat_lbl, LV_ALIGN_TOP_LEFT, 8, 46);
+
+    lv_obj_t *scan = mk_btn(s_wifi_page, "扫描", 90, 44, C_ACCENT);
+    lv_obj_align(scan, LV_ALIGN_TOP_RIGHT, 0, 44);
+    lv_obj_add_event_cb(scan, wifi_scan_cb, LV_EVENT_CLICKED, NULL);
+
+    s_wifi_list = lv_obj_create(s_wifi_page);
+    lv_obj_set_size(s_wifi_list, 452, 370);
+    lv_obj_align(s_wifi_list, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_set_style_bg_color(s_wifi_list, lv_color_hex(0x0d1117), 0);
+    lv_obj_set_style_border_width(s_wifi_list, 0, 0);
+    lv_obj_set_style_pad_all(s_wifi_list, 4, 0);
+    lv_obj_set_flex_flow(s_wifi_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_wifi_list, 6, 0);
+
+    radio_add_button(RADIO_WIFI, s_wifi_page, scan);
+    set_cjk(s_wifi_page);
+}
+
+/* ================= 蓝牙 ================= */
+#define MAX_BT_DEV  16
+static char s_bt_names[MAX_BT_DEV][64];
+static char s_bt_macs[MAX_BT_DEV][20];
+static esp_bd_addr_t s_bt_addrs[MAX_BT_DEV];
+static int s_bt_cnt = 0;
+static SemaphoreHandle_t s_spp_down;
+static bool s_bt_pick_audio = false;
+static bool s_spp_inited = false;
+static esp_bd_addr_t s_spp_target;
+static uint32_t s_spp_handle = 0;
+static atomic_bool s_bt_searching;
+static esp_bd_addr_t s_selected_audio;
+static char s_selected_name[64];
+static bool s_selecting;
+static portMUX_TYPE s_result_lock = portMUX_INITIALIZER_UNLOCKED;
+static esp_bd_addr_t s_result_address;
+static int s_result;
+
+bool settings_bt_scanning(void)
+{
+    return s_bt_searching;
+}
+
+void settings_bt_result(const uint8_t *address, bool success)
+{
+    portENTER_CRITICAL(&s_result_lock);
+    memcpy(s_result_address, address, 6);
+    s_result = success ? 1 : -1;
+    portEXIT_CRITICAL(&s_result_lock);
+}
+
+static void bt_set_status(const char *txt)
+{
+    if (example_lvgl_lock(50)) {
+        if (s_bt_stat_lbl && settings_bt_ready() && !s_radio[RADIO_BT].busy) {
+            lv_label_set_text(s_bt_stat_lbl, txt);
+        }
+        example_lvgl_unlock();
+    }
+}
+
+
+/* 点击设备后发起 A2DP 连接 */
+static void bt_close_cb(lv_event_t *e);
+
+static void bt_dev_click_cb(lv_event_t *e)
+{
+    lv_obj_t *b = lv_event_get_target(e);
+    int idx = (int)(intptr_t)lv_obj_get_user_data(b);
+    if (idx < 0 || idx >= s_bt_cnt || !settings_bt_ready() || s_radio[RADIO_BT].busy) {
+        return;
+    }
+    if (s_bt_searching) esp_bt_gap_cancel_discovery();
+    portENTER_CRITICAL(&s_result_lock);
+    s_result = 0;
+    portEXIT_CRITICAL(&s_result_lock);
+    if (!music_bt_connect(s_bt_addrs[idx])) {
+        lv_label_set_text(s_bt_stat_lbl, "连接请求失败，请重试");
+        return;
+    }
+    memcpy(s_selected_audio, s_bt_addrs[idx], 6);
+    snprintf(s_selected_name, sizeof(s_selected_name), "%s", s_bt_names[idx]);
+    s_selected_name[strcspn(s_selected_name, "\r\n")] = 0;
+    s_selecting = true;
+    lv_label_set_text(s_bt_stat_lbl, "连接中（蓝牙音频）...");
+}
+
+static void finish_audio_selection(void)
+{
+    esp_bd_addr_t address;
+    portENTER_CRITICAL(&s_result_lock);
+    int result = s_result;
+    memcpy(address, s_result_address, 6);
+    s_result = 0;
+    portEXIT_CRITICAL(&s_result_lock);
+    if (!result || !s_selecting || memcmp(address, s_selected_audio, 6)) return;
+    s_selecting = false;
+    if (!settings_bt_ready() || s_radio[RADIO_BT].busy) return;
+    if (result > 0) {
+        bdaddr_str(s_saved_bt_addr, sizeof(s_saved_bt_addr), address);
+        snprintf(s_saved_bt_name, sizeof(s_saved_bt_name), "%s", s_selected_name);
+        s_have_bt_cfg = true;
+        cfg_save_bt(s_saved_bt_addr, s_saved_bt_name);
+    }
+    if (!s_bt_page) return;
+    if (result > 0 && s_bt_pick_audio) bt_close_cb(NULL);
+    else lv_label_set_text(s_bt_stat_lbl, result > 0 ? "蓝牙音频已连接" : "连接失败，请开启设备配对模式");
+}
+
+static void bt_spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
+{
+    if (event == ESP_SPP_UNINIT_EVT) {
+        xSemaphoreGive(s_spp_down);
+        return;
+    }
+    if (!settings_bt_ready()) return;
+    switch (event) {
+    case ESP_SPP_INIT_EVT:
+        break;
+    case ESP_SPP_DISCOVERY_COMP_EVT:
+        if (param->disc_comp.status == ESP_SPP_SUCCESS && param->disc_comp.scn_num > 0) {
+            bt_set_status("发现服务，正在连接...");
+            esp_spp_connect(ESP_SPP_SEC_AUTHENTICATE, ESP_SPP_ROLE_MASTER,
+                            param->disc_comp.scn[0], s_spp_target);
+        } else {
+            bt_set_status("该设备不支持串口服务（SPP）");
+        }
+        break;
+    case ESP_SPP_OPEN_EVT:
+        if (param->open.status == ESP_SPP_SUCCESS) {
+            s_spp_handle = param->open.handle;
+            bt_set_status("已连接");
+            char addr[20];
+            bdaddr_str(addr, sizeof(addr), s_spp_target);
+            const char *nm = s_saved_bt_name;
+            for (int i = 0; i < s_bt_cnt; i++) {
+                if (memcmp(s_bt_addrs[i], s_spp_target, 6) == 0) {
+                    nm = s_bt_names[i];
+                    break;
+                }
+            }
+            snprintf(s_saved_bt_addr, sizeof(s_saved_bt_addr), "%s", addr);
+            snprintf(s_saved_bt_name, sizeof(s_saved_bt_name), "%s", nm);
+            s_have_bt_cfg = true;
+            cfg_save_bt(s_saved_bt_addr, s_saved_bt_name);
+        } else {
+            bt_set_status("连接失败");
+        }
+        break;
+    case ESP_SPP_CLOSE_EVT:
+        s_spp_handle = 0;
+        bt_set_status("已断开");
+        break;
+    default:
+        break;
+    }
+}
+
+static void bt_add_row(int idx)
+{
+    if (!s_bt_list || idx < 0 || idx >= s_bt_cnt) {
+        return;
+    }
+    char txt[96];
+    snprintf(txt, sizeof(txt), "%s\n%s", s_bt_names[idx], s_bt_macs[idx]);
+    lv_obj_t *row = lv_btn_create(s_bt_list);
+    lv_obj_set_size(row, 440, 64);
+    lv_obj_set_style_bg_color(row, C_BTN, 0);
+    lv_obj_set_style_radius(row, 10, 0);
+    lv_obj_t *l = lv_label_create(row);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, C_TEXT, 0);
+    lv_obj_set_style_text_font(l, &cjk_font_24, 0);
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, 8, 0);
+    lv_obj_set_user_data(row, (void *)(intptr_t)idx);
+    lv_obj_add_event_cb(row, bt_dev_click_cb, LV_EVENT_CLICKED, NULL);
+}
+
+static void bt_disc_add(const char *name, const esp_bd_addr_t bda)
+{
+    if (s_bt_cnt >= MAX_BT_DEV) {
+        return;
+    }
+    char mac[20];
+    snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+    /* 去重 */
+    for (int i = 0; i < s_bt_cnt; i++) {
+        if (strcmp(s_bt_macs[i], mac) == 0) {
+            return;
+        }
+    }
+    snprintf(s_bt_names[s_bt_cnt], 64, "%s", name[0] ? name : "(未知设备)");
+    snprintf(s_bt_macs[s_bt_cnt], 20, "%s", mac);
+    memcpy(s_bt_addrs[s_bt_cnt], bda, 6);
+    s_bt_cnt++;
+
+    bt_add_row(s_bt_cnt - 1);
+    lv_label_set_text_fmt(s_bt_stat_lbl, "发现 %d 个设备", s_bt_cnt);
+}
+
+/* 打开蓝牙页时先显示已保存设备（已连接的设备不会再响应 inquiry 扫描） */
+static void bt_add_saved_row(void)
+{
+    if (!s_saved_bt_addr[0] || s_bt_cnt >= MAX_BT_DEV) {
+        return;
+    }
+    unsigned int b[6] = {0};
+    if (sscanf(s_saved_bt_addr, "%x:%x:%x:%x:%x:%x",
+               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+        return;
+    }
+    esp_bd_addr_t bda = { (uint8_t)b[0], (uint8_t)b[1], (uint8_t)b[2],
+                          (uint8_t)b[3], (uint8_t)b[4], (uint8_t)b[5] };
+    for (int i = 0; i < s_bt_cnt; i++) {
+        if (memcmp(s_bt_addrs[i], bda, 6) == 0) {
+            bt_add_row(i);
+            return;
+        }
+    }
+    memcpy(s_bt_addrs[s_bt_cnt], bda, 6);
+    snprintf(s_bt_names[s_bt_cnt], 64, "%s", s_saved_bt_name[0] ? s_saved_bt_name : "(已保存设备)");
+    snprintf(s_bt_macs[s_bt_cnt], 20, "%s", s_saved_bt_addr);
+    s_bt_cnt++;
+    bt_add_row(s_bt_cnt - 1);
+}
+
+static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
+{
+    if (!settings_bt_ready()) return;
+    if (event == ESP_BT_GAP_DISC_RES_EVT) {
+        char name[64] = {0};
+        for (int i = 0; i < param->disc_res.num_prop; i++) {
+            esp_bt_gap_dev_prop_t *p = &param->disc_res.prop[i];
+            if (p->type == ESP_BT_GAP_DEV_PROP_BDNAME && p->len > 0) {
+                int l = p->len;
+                if (l > 63) {
+                    l = 63;
+                }
+                memcpy(name, p->val, l);
+                name[l] = 0;
+            } else if (p->type == ESP_BT_GAP_DEV_PROP_EIR && p->len > 0) {
+                const uint8_t *eir = (const uint8_t *)p->val;
+                int len = p->len;
+                int pos = 0;
+                while (pos + 2 <= len) {
+                    uint8_t el = eir[pos];
+                    if (el == 0 || pos + 1 + el > len) {
+                        break;
+                    }
+                    uint8_t type = eir[pos + 1];
+                    if ((type == 0x08 || type == 0x09) && name[0] == 0) {
+                        int nl = el - 1;
+                        if (nl > 63) {
+                            nl = 63;
+                        }
+                        memcpy(name, &eir[pos + 2], nl);
+                        name[nl] = 0;
+                    }
+                    pos += 1 + el;
+                }
+            }
+        }
+        if (example_lvgl_lock(50)) {
+            if (s_bt_list && !s_selecting && settings_bt_ready() && !s_radio[RADIO_BT].busy)
+                bt_disc_add(name, param->disc_res.bda);
+            example_lvgl_unlock();
+        }
+    } else if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT) {
+        bool inq = (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED);
+        s_bt_searching = inq;
+        if (example_lvgl_lock(50)) {
+            if (s_bt_stat_lbl && !s_selecting && !s_radio[RADIO_BT].busy)
+                lv_label_set_text(s_bt_stat_lbl, inq ? "正在搜索..." : "搜索完成");
+            example_lvgl_unlock();
+        }
+    } else if (event == ESP_BT_GAP_CFM_REQ_EVT) {
+        /* 简单配对：自动确认 */
+        esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
+    } else if (event == ESP_BT_GAP_PIN_REQ_EVT) {
+        /* 传统配对：固定 PIN 1234 */
+        esp_bt_pin_code_t pin = {'1', '2', '3', '4'};
+        esp_bt_gap_pin_reply(param->pin_req.bda, true, 4, pin);
+        bt_set_status("配对中（PIN 1234）...");
+    } else if (event == ESP_BT_GAP_AUTH_CMPL_EVT) {
+        ESP_LOGI(TAG, "GAP authentication status=%d", param->auth_cmpl.stat);
+        if (param->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS) {
+            bt_set_status("配对成功");
+        } else {
+            bt_set_status("配对失败");
+        }
+    }
+}
+
+static esp_err_t bt_stop(void)
+{
+    s_radio[RADIO_BT].on = false;
+    s_bt_searching = false;
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
+        esp_bt_gap_cancel_discovery();
+        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+        music_bt_shutdown();
+        if (s_spp_inited) {
+            xSemaphoreTake(s_spp_down, 0);
+            if (esp_spp_deinit() == ESP_OK && !xSemaphoreTake(s_spp_down, pdMS_TO_TICKS(1800)))
+                ESP_LOGW(TAG, "SPP 关闭超时");
+            s_spp_inited = false;
+            s_spp_handle = 0;
+        }
+        ESP_RETURN_ON_ERROR(esp_bluedroid_disable(), TAG, "host disable");
+    }
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_INITIALIZED)
+        ESP_RETURN_ON_ERROR(esp_bluedroid_deinit(), TAG, "host deinit");
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED)
+        ESP_RETURN_ON_ERROR(esp_bt_controller_disable(), TAG, "controller disable");
+    return ESP_OK;
+}
+
+static esp_err_t bt_start(void)
+{
+    if (!s_spp_down) s_spp_down = xSemaphoreCreateBinary();
+    if (!s_spp_down) return ESP_ERR_NO_MEM;
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
+        esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+        ESP_RETURN_ON_ERROR(esp_bt_controller_init(&cfg), TAG, "controller init");
+    }
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_INITED)
+        ESP_RETURN_ON_ERROR(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT), TAG, "controller enable");
+    ESP_RETURN_ON_ERROR(esp_bluedroid_init(), TAG, "host init");
+    ESP_RETURN_ON_ERROR(esp_bluedroid_enable(), TAG, "host enable");
+    ESP_RETURN_ON_ERROR(esp_bt_gap_register_callback(bt_gap_cb), TAG, "GAP");
+    ESP_RETURN_ON_ERROR(esp_bt_gap_set_device_name("S31-FILEMGR"), TAG, "name");
+    ESP_RETURN_ON_ERROR(esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE), TAG, "scan mode");
+    esp_spp_cfg_t spp_cfg = {.mode = ESP_SPP_MODE_CB};
+    ESP_RETURN_ON_ERROR(esp_spp_register_callback(bt_spp_cb), TAG, "SPP callback");
+    ESP_RETURN_ON_ERROR(esp_spp_enhanced_init(&spp_cfg), TAG, "SPP init");
+    s_spp_inited = true;
+    if (!music_bt_init()) return ESP_FAIL;
+    s_radio[RADIO_BT].on = true;
+    if (s_have_bt_cfg) {
+        unsigned int b[6];
+        if (sscanf(s_saved_bt_addr, "%x:%x:%x:%x:%x:%x",
+                   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+            for (int i = 0; i < 6; i++) s_spp_target[i] = (uint8_t)b[i];
+            music_bt_connect(s_spp_target);
+        }
+    }
+    return ESP_OK;
+}
+
+static void bt_scan_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!s_bt_list || !settings_bt_ready() || s_radio[RADIO_BT].busy) return;
+    if (s_bt_searching) return;
+    if (s_selecting) {
+        music_bt_disconnect();
+        s_selecting = false;
+    }
+    lv_obj_clean(s_bt_list);
+    s_bt_cnt = 0;
+    s_bt_searching = true;
+    if (esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 10, 0) != ESP_OK) {
+        s_bt_searching = false;
+        lv_label_set_text(s_bt_stat_lbl, "请稍后再扫描");
+    }
+    bt_add_saved_row();   /* 扫描后也保留已保存/已连接的设备行 */
+}
+
+static void bt_close_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_bt_page) {
+        if (s_bt_searching && settings_bt_ready()) esp_bt_gap_cancel_discovery();
+        lv_obj_del(s_bt_page);
+        s_bt_page = NULL;
+        s_bt_list = NULL;
+        s_bt_stat_lbl = NULL;
+        s_radio[RADIO_BT].scan = s_radio[RADIO_BT].power = NULL;
+    }
+}
+
+static void bt_page_show(void)
+{
+    overlay_close();
+    if (s_bt_page) return;
+    s_bt_page = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_bt_page, 460, 460);
+    lv_obj_set_pos(s_bt_page, 0, 0);
+    lv_obj_set_style_bg_color(s_bt_page, C_PANEL, 0);
+    lv_obj_set_style_border_width(s_bt_page, 0, 0);
+    lv_obj_set_style_radius(s_bt_page, 0, 0);
+    lv_obj_set_style_pad_all(s_bt_page, 4, 0);
+    lv_obj_clear_flag(s_bt_page, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = lv_label_create(s_bt_page);
+    lv_label_set_text(title, s_bt_pick_audio ? "选择音乐输出" : "蓝牙");
+    lv_obj_set_style_text_color(title, C_ACCENT, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 8, 4);
+
+    lv_obj_t *close = mk_btn(s_bt_page, "返回", 90, 44, C_BTN);
+    lv_obj_align(close, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_add_event_cb(close, bt_close_cb, LV_EVENT_CLICKED, NULL);
+
+    s_bt_stat_lbl = lv_label_create(s_bt_page);
+    lv_label_set_text(s_bt_stat_lbl, "点击「扫描」搜索附近蓝牙设备");
+    lv_obj_set_style_text_color(s_bt_stat_lbl, C_MUTED, 0);
+    lv_obj_align(s_bt_stat_lbl, LV_ALIGN_TOP_LEFT, 8, 46);
+
+    lv_obj_t *scan = mk_btn(s_bt_page, "扫描", 90, 44, C_ACCENT);
+    lv_obj_align(scan, LV_ALIGN_TOP_RIGHT, 0, 44);
+    lv_obj_add_event_cb(scan, bt_scan_cb, LV_EVENT_CLICKED, NULL);
+
+    s_bt_list = lv_obj_create(s_bt_page);
+    lv_obj_set_size(s_bt_list, 452, 370);
+    lv_obj_align(s_bt_list, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_set_style_bg_color(s_bt_list, lv_color_hex(0x0d1117), 0);
+    lv_obj_set_style_border_width(s_bt_list, 0, 0);
+    lv_obj_set_style_pad_all(s_bt_list, 6, 0);
+    lv_obj_set_flex_flow(s_bt_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_bt_list, 8, 0);
+
+    radio_add_button(RADIO_BT, s_bt_page, scan);
+    set_cjk(s_bt_page);
+}
+
+/* ================= 快捷设置面板 ================= */
+static void vol_slider_cb(lv_event_t *e)
+{
+    lv_obj_t *sl = lv_event_get_target(e);
+    int v = lv_slider_get_value(sl);
+    music_player_set_volume(v);
+    if (s_vol_lbl) {
+        char b[16];
+        snprintf(b, sizeof(b), "%d%%", v);
+        lv_label_set_text(s_vol_lbl, b);
+    }
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        appcfg_set_int("volume", v);
+        ESP_LOGI(TAG, "音量设置: %d%%", v);
+    }
+}
+
+static void bright_slider_cb(lv_event_t *e)
+{
+    lv_obj_t *sl = lv_event_get_target(e);
+    int v = lv_slider_get_value(sl);
+    app_set_brightness(v);
+    if (s_bright_lbl) {
+        char b[16];
+        snprintf(b, sizeof(b), "%d%%", v);
+        lv_label_set_text(s_bright_lbl, b);
+    }
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        appcfg_set_int("brightness", v);
+        ESP_LOGI(TAG, "亮度设置: %d%%", v);
+    }
+}
+
+static void quick_panel_show(void);
+
+static void system_close_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_system) {
+        lv_obj_del(s_system);
+        s_system = NULL;
+    }
+}
+
+static void system_action_cb(lv_event_t *e)
+{
+    switch ((theme_home_action_t)(intptr_t)lv_event_get_user_data(e)) {
+    case THEME_HOME_ACTION_WIFI: settings_open_wifi(); break;
+    case THEME_HOME_ACTION_BLUETOOTH: settings_open_bt(); break;
+    case THEME_HOME_ACTION_ABOUT: home_show_about(); break;
+    case THEME_HOME_ACTION_RESCAN: {
+        int count = filemgr_rescan();
+        lv_obj_t *label = theme_button_label(lv_event_get_target(e));
+        if (label) {
+            if (count < 0) lv_label_set_text(label, "扫描失败");
+            else lv_label_set_text_fmt(label, "已扫描 %d 项", count);
+        }
+        break;
+    }
+    case THEME_HOME_ACTION_SETTINGS: quick_panel_show(); break;
+    default: break;
+    }
+}
+
+void settings_open_system(void)
+{
+    overlay_close();
+    if (s_system) {
+        lv_obj_move_foreground(s_system);
+        return;
+    }
+    s_system = theme_menu_create(MENU_SETTINGS, system_close_cb);
+    theme_menu_bind(s_system, "wifi", system_action_cb, THEME_HOME_ACTION_WIFI);
+    theme_menu_bind(s_system, "bluetooth", system_action_cb, THEME_HOME_ACTION_BLUETOOTH);
+    theme_menu_bind(s_system, "rescan", system_action_cb, THEME_HOME_ACTION_RESCAN);
+    theme_menu_bind(s_system, "about", system_action_cb, THEME_HOME_ACTION_ABOUT);
+    theme_menu_bind(s_system, "openQuick", system_action_cb, THEME_HOME_ACTION_SETTINGS);
+}
+
+static lv_obj_t *quick_slider(const char *slider, const char *label, int value, lv_event_cb_t cb)
+{
+    lv_obj_t *sl = theme_menu_item(s_quick, slider);
+    lv_obj_t *lbl = theme_menu_item(s_quick, label);
+    if (sl) {
+        lv_slider_set_value(sl, value, LV_ANIM_OFF);
+        lv_obj_add_event_cb(sl, cb, LV_EVENT_VALUE_CHANGED, NULL);
+        lv_obj_add_event_cb(sl, cb, LV_EVENT_RELEASED, NULL);
+    }
+    if (lbl) lv_label_set_text_fmt(lbl, "%d%%", value);
+    return lbl;
+}
+
+static void quick_panel_show(void)
+{
+    if (s_quick) return;
+    s_quick = theme_menu_create(MENU_QUICK, backdrop_cb);
+    s_bright_lbl = quick_slider("light", "lightValue", app_get_brightness(), bright_slider_cb);
+    s_vol_lbl = quick_slider("sound", "soundValue", music_player_get_volume(), vol_slider_cb);
+    s_radio[RADIO_WIFI].quick = theme_menu_bind(s_quick, "wifiPower", radio_click, RADIO_WIFI);
+    s_radio[RADIO_BT].quick = theme_menu_bind(s_quick, "btPower", radio_click, RADIO_BT);
+    for (int i = 0; i < RADIO_COUNT; i++) radio_refresh(i);
+}
+
+/* ================= 下拉手势检测 ================= */
+static lv_indev_t *s_indev = NULL;
+static bool s_pressed = false;
+static bool s_track = false;
+static bool s_track_up = false;
+static lv_coord_t s_start_y = 0;
+static settings_pullup_cb_t s_pullup_cb = NULL;
+
+#define PULL_ZONE_Y   40
+#define PULL_DIST     60
+#define PULLUP_ZONE_Y 380
+#define PULLUP_DIST   50
+
+void settings_set_pullup_cb(settings_pullup_cb_t cb)
+{
+    s_pullup_cb = cb;
+}
+
+bool settings_overlay_active(void)
+{
+    return (s_system != NULL) || (s_quick != NULL) || (s_wifi_page != NULL) || (s_bt_page != NULL) || (s_input != NULL);
+}
+
+static void pull_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (s_selecting) finish_audio_selection();
+    for (int i = 0; i < RADIO_COUNT; i++) {
+        if (atomic_exchange(&s_radio[i].done, false)) {
+            s_radio[i].busy = false;
+            radio_refresh(i);
+        }
+    }
+    if (atomic_exchange(&s_scan_done, false)) wifi_scan_finish();
+    if (!s_indev) {
+        s_indev = lv_indev_get_next(NULL);
+        if (!s_indev) {
+            return;
+        }
+    }
+    lv_point_t p;
+    lv_indev_get_point(s_indev, &p);
+    bool pressed = (s_indev->proc.state == LV_INDEV_STATE_PRESSED);
+
+    if (pressed && !s_pressed) {
+        s_start_y = p.y;
+        s_track = (p.y < PULL_ZONE_Y) && !s_wifi_page && !s_bt_page && !s_input;
+        s_track_up = (p.y > PULLUP_ZONE_Y);
+    }
+    if (pressed && s_track && (p.y - s_start_y) > PULL_DIST) {
+        ESP_LOGI(TAG, "下拉触发 y=%d", (int)p.y);
+        s_track = false;
+        quick_panel_show();
+    }
+    if (pressed && s_track_up && (s_start_y - p.y) > PULLUP_DIST) {
+        ESP_LOGI(TAG, "上拉触发 y=%d", (int)p.y);
+        s_track_up = false;
+        if (s_pullup_cb && !settings_overlay_active()) {
+            s_pullup_cb();
+        }
+    }
+    if (!pressed) {
+        s_track = false;
+        s_track_up = false;
+    }
+    s_pressed = pressed;
+}
+
+
+static void radio_enable_button(lv_obj_t *button, bool enable)
+{
+    if (enable) lv_obj_clear_state(button, LV_STATE_DISABLED);
+    else lv_obj_add_state(button, LV_STATE_DISABLED);
+}
+
+static void radio_refresh(int id)
+{
+    radio_t *r = &s_radio[id];
+    bool on = r->on;
+    bool available = !r->busy && s_radio_task;
+    bool failed = !r->busy && r->failed;
+    const char *progress = r->target ? "开启中..." : "关闭中...";
+    const char *state = r->busy ? progress : failed ? (on ? "开!" : "关!") : on ? "开" : "关";
+    if (r->quick) {
+        const theme_menu_element_t *item = lv_obj_get_user_data(r->quick);
+        lv_label_set_text_fmt(theme_button_label(r->quick), "%s %s", item->title, state);
+        theme_menu_select(r->quick, on && !r->busy);
+        radio_enable_button(r->quick, available);
+    }
+    if (!r->power) return;
+    lv_obj_t *status = id == RADIO_WIFI ? s_wifi_stat_lbl : s_bt_stat_lbl;
+    lv_label_set_text(lv_obj_get_child(r->power, 0), r->busy ? progress : on ? "关闭" : "开启");
+    lv_obj_set_style_bg_color(r->power, on ? C_BTN : C_GREEN, 0);
+    radio_enable_button(r->power, available);
+    radio_enable_button(r->scan, available && on && !(id == RADIO_WIFI && s_scanning));
+    lv_obj_clean(id == RADIO_WIFI ? s_wifi_list : s_bt_list);
+    if (id == RADIO_BT) s_bt_cnt = 0;
+    else s_ap_cnt = 0;
+    if (r->busy) {
+        lv_label_set_text(status, progress);
+        return;
+    }
+    if (on && id == RADIO_BT) bt_add_saved_row();
+    if (!s_radio_task || failed) lv_label_set_text(status, "操作失败，请重试");
+    else if (r->save_failed) lv_label_set_text(status, "开关状态保存失败");
+    else if (!on) lv_label_set_text(status, "已关闭");
+    else if (id == RADIO_BT) lv_label_set_text_fmt(status, "已开启  %s", music_bt_state_str());
+    else if (s_scanning) lv_label_set_text(status, "扫描中...");
+    else wifi_scan_and_show();
+}
+
+static void radio_request(int id, bool on, bool remember)
+{
+    radio_t *r = &s_radio[id];
+    if (r->busy || !s_radio_task) return;
+    r->busy = true;
+    r->target = on;
+    r->remember = remember;
+    if (id == RADIO_WIFI) s_scanning = false;
+    if (id == RADIO_BT) s_selecting = false;
+    radio_refresh(id);
+    xTaskNotify(s_radio_task, 1U << id, eSetBits);
+}
+
+static void radio_click(lv_event_t *e)
+{
+    int id = (intptr_t)lv_event_get_user_data(e);
+    radio_request(id, !s_radio[id].on, true);
+}
+
+static esp_err_t radio_save(const radio_t *r)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("radios", NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(handle, r->key, r->on);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
+
+/* 驱动启停、蓝牙回调收尾和 NVS 写入均在内部 RAM 栈执行，不阻塞 UI。 */
+static void radio_worker(void *arg)
+{
+    (void)arg;
+    uint32_t bits;
+    for (;;) {
+        xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+        for (int i = 0; i < RADIO_COUNT; i++) {
+            if (!(bits & (1U << i))) continue;
+            radio_t *r = &s_radio[i];
+            esp_err_t err;
+            if (i == RADIO_WIFI) {
+                err = wifi_power(r->target);
+            } else {
+                err = r->target ? bt_start() : bt_stop();
+                if (err != ESP_OK) {
+                    if (r->target) bt_stop();
+                    r->on = esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED;
+                }
+            }
+            r->failed = err != ESP_OK;
+            r->save_failed = !r->failed && r->remember && radio_save(r) != ESP_OK;
+            if (r->save_failed) ESP_LOGW(TAG, "NVS 保存开关失败 %s", r->key);
+            ESP_LOGI(TAG, "radio %s target=%d on=%d %s", r->key, r->target, r->on, esp_err_to_name(err));
+            settings_log_mem(r->key);
+            r->done = true;
+        }
+    }
+}
+
+static void radio_init(void)
+{
+    uint8_t wanted[RADIO_COUNT] = {s_have_wifi_cfg, s_have_bt_cfg};
+    nvs_handle_t handle;
+    if (nvs_open("radios", NVS_READONLY, &handle) == ESP_OK) {
+        for (int i = 0; i < RADIO_COUNT; i++)
+            nvs_get_u8(handle, s_radio[i].key, &wanted[i]);
+        nvs_close(handle);
+    }
+    ESP_LOGI(TAG, "radio restore wifi=%d bt=%d", wanted[RADIO_WIFI], wanted[RADIO_BT]);
+    if (xTaskCreate(radio_worker, "radio", 6144, NULL, 5, &s_radio_task) != pdPASS) {
+        ESP_LOGE(TAG, "无法创建无线控制任务");
+        return;
+    }
+    for (int i = 0; i < RADIO_COUNT; i++)
+        if (wanted[i]) radio_request(i, true, false);
+}
+
+void settings_init(void)
+{
+    /* Wi-Fi/蓝牙/PHY 校准都需要 NVS，开机先初始化 */
+    esp_err_t nvs_e = nvs_flash_init();
+    if (nvs_e == ESP_ERR_NVS_NO_FREE_PAGES || nvs_e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+    cfg_load();
+    lv_indev_t *ind = lv_indev_get_next(NULL);
+    ESP_LOGI(TAG, "设置系统初始化 indev=%p", ind);
+    lv_timer_create(pull_timer_cb, 30, NULL);
+    settings_log_mem("settings_init");
+    radio_init();
+    ESP_LOGI(TAG, "设置系统已就绪（顶部下拉呼出）");
+}
+
+/* ---- 供桌面启动器调用的入口 ---- */
+void settings_open_panel(void)
+{
+    quick_panel_show();
+}
+
+void settings_open_wifi(void)
+{
+    wifi_page_show();
+}
+
+void settings_open_bt(void)
+{
+    s_bt_pick_audio = false;
+    bt_page_show();
+}
+
+bool settings_wifi_ready(void)
+{
+    return s_radio[RADIO_WIFI].on;
+}
+
+bool settings_bt_ready(void)
+{
+    return s_radio[RADIO_BT].on;
+}
+
+/* 打开蓝牙页，点击设备时选择音乐输出（A2DP） */
+void settings_open_bt_audio(void)
+{
+    s_bt_pick_audio = true;
+    bt_page_show();
+}

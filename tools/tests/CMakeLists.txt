@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(theme_test C)
+get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(LV "${ROOT}/managed_components/lvgl__lvgl")
+file(GLOB_RECURSE LV_SOURCES "${LV}/src/*.c")
+add_executable(theme_test theme_v6.c ${ROOT}/main/theme_ui.c ${ROOT}/main/cjk_font_24.c ${LV_SOURCES})
+target_include_directories(theme_test PRIVATE host ${ROOT}/main ${ROOT}/build ${LV})
+target_compile_definitions(theme_test PRIVATE HOST_LVGL LV_CONF_SKIP LV_KCONFIG_IGNORE LV_USE_USER_DATA=1 LV_COLOR_16_SWAP=1 LV_MEM_CUSTOM=1 LV_FONT_FMT_TXT_LARGE=1 LV_USE_LARGE_COORD=1 LV_USE_PNG=1)

@@ -1,0 +1,19 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define PET_REPLY_TEXT 448
+void pet_reply_context(unsigned generation);
+bool pet_reply_playing(void);
+void pet_reply_discard(unsigned generation);
+bool pet_tts_probe(void);
+bool pet_reply_say(const char *text, int fallback, unsigned generation);
+typedef struct {
+    char url[128], token[80], session[24];
+    const int16_t *pcm;
+    size_t frames;
+    unsigned generation;
+} pet_turn_t;
+const char *pet_gateway_prepare(pet_turn_t *turn, unsigned generation);
+const char *pet_gateway_reply(const pet_turn_t *turn, char reply[PET_REPLY_TEXT]);
