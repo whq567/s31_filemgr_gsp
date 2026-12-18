@@ -7,6 +7,14 @@
 #define MALLOC_CAP_SPIRAM 1
 #define heap_caps_calloc(n,s,cap) calloc(n,s)
 #define ESP_OK 0
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define MBEDTLS_ERR_SSL_ALLOC_FAILED (-141)
+static int tls_error;
+static int esp_http_client_get_and_clear_last_tls_error(int c,int *code,int *flags) {
+    *code=tls_error;
+    return -1;
+}
 #define HTTP_METHOD_POST 1
 #define esp_crt_bundle_attach 1
 typedef struct { const char *url; int method,crt_bundle_attach,disable_auto_redirect,timeout_ms; } esp_http_client_config_t;
@@ -28,7 +36,7 @@ static int esp_http_client_set_header(int c,const char *key,const char *value) {
     if (!strcmp(key,"Authorization")) assert(!strcmp(value,phase==1?"Bearer one":"Bearer two"));
     return 0;
 }
-static int esp_http_client_open(int c,int size) { pos=0; expected=size; return 0; }
+static int esp_http_client_open(int c,int size) { pos=0; expected=size; return tls_error; }
 static int esp_http_client_write(int c,const char *p,int n) {
     if(n>7)n=7;
     assert(pos+n<sizeof bytes);
@@ -68,4 +76,8 @@ int main(void) {
     status=401;
     assert(strstr(pet_cloud_reply(&t,"小栀",out),"密钥") && phase==1);
     puts("pet cloud mock passed");
+    tls_error=141;
+    assert(strstr(pet_cloud_reply(&t,"小栀",out),"内存不足"));
+    tls_error=-141;
+    assert(strstr(pet_cloud_reply(&t,"小栀",out),"内存不足"));
 }

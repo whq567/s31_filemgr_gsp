@@ -5,6 +5,8 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "esp_log.h"
+#include "mbedtls/ssl.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,13 +96,25 @@ static const char *post(const endpoint_t *e, const pet_turn_t *audio, const char
     snprintf(auth,sizeof auth,"Bearer %s",e->key);
     if (esp_http_client_set_header(c,"Authorization",auth)!=ESP_OK ||
         esp_http_client_set_header(c,"Content-Type",audio?"multipart/form-data; boundary=" BOUNDARY:"application/json")!=ESP_OK ||
-        esp_http_client_open(c,size)!=ESP_OK) goto out;
+        esp_http_client_open(c,size)!=ESP_OK) {
+        int code=0, flags=0;
+        int err=esp_http_client_get_and_clear_last_tls_error(c,&code,&flags);
+        ESP_LOGW("pet_cloud","%s connect err=%d tls=%d flags=%x internal_max=%u psram_max=%u",
+                 audio?"asr":"chat",err,code,(unsigned)flags,
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        if (code==MBEDTLS_ERR_SSL_ALLOC_FAILED || code==-MBEDTLS_ERR_SSL_ALLOC_FAILED)
+            error="加密连接内存不足";
+        else if (flags) error="证书校验失败，请检查日期和时间";
+        goto out;
+    }
     if (audio) {
         if (!write_all(c,head,strlen(head)) || !write_all(c,wav,44) ||
             !write_all(c,audio->pcm,bytes) || !write_all(c,tail,strlen(tail))) goto out;
     } else if (!write_all(c,json,size)) goto out;
     if (esp_http_client_fetch_headers(c)<0) goto out;
     int status=esp_http_client_get_status_code(c);
+    ESP_LOGI("pet_cloud","%s HTTP %d",audio?"asr":"chat",status);
     if (status!=200) {
         if (status==401 || status==403) error=audio?"转写密钥或权限错误":"对话密钥或权限错误";
         else if (status==402 || status==429) error="请检查云端余额或限流";
