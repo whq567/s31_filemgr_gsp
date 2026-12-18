@@ -17,6 +17,16 @@ static theme_menu_element_t *find_item(theme_menu_id_t page, const char *key)
 
 #ifdef HOST_LVGL
 #include "theme_ui.h"
+#include "sensor_ui.h"
+LV_FONT_DECLARE(cjk_font_24);
+#include "sensors.h"
+static sensor_sample_t sample;
+static int manual = 80, auto_light;
+sensor_sample_t sensors_read(void) { return sample; }
+int app_get_brightness(void) { return manual; }
+void app_set_brightness(int v) { manual = v; }
+void appcfg_set_int(const char *key, int v) { assert(!strcmp(key, "auto_light")); auto_light = v; }
+int appcfg_get_int(const char *key, int def) { return !strcmp(key,"auto_light") ? auto_light : def; }
 #include "src/extra/libs/png/lodepng.h"
 static lv_color_t pixels[460*460];
 static int clicked;
@@ -40,6 +50,7 @@ static void test_views(const char *mode)
     driver.hor_res=driver.ver_res=460;
     driver.flush_cb=flush;
     lv_disp_t *disp=lv_disp_drv_register(&driver);
+    sensor_ui_start();
     const char *ids[]={"loop0","fit0","close","wifi"};
     for(int i=0;i<MENU_COUNT;++i) {
         lv_obj_t *menu=theme_menu_create(i,hit);
@@ -85,6 +96,28 @@ static void test_views(const char *mode)
         if (i < 2) fill = item->active_color;
         lv_color_t expected = theme_tone(lv_color_hex(fill), e->brightness);
         assert(lv_obj_get_style_bg_color_filtered(button,0).full == expected.full);
+        if (i == MENU_SETTINGS) {
+            sample = (sensor_sample_t){.battery_ok=true,.percent=86,.millivolts=4050,
+                .light_ok=true,.lux=120,.mag_ok=true,.shake_count=3};
+            sensor_settings_attach(menu);
+            lv_obj_t *card = lv_obj_get_child(menu, -1);
+            lv_obj_t *toggle = lv_obj_get_child(card, -1);
+            lv_obj_update_layout(menu);
+            assert(lv_obj_get_y(theme_menu_item(menu,"openQuick")) +
+                   lv_obj_get_height(theme_menu_item(menu,"openQuick")) <= lv_obj_get_y(card));
+            lv_event_send(toggle, LV_EVENT_CLICKED, NULL);
+            lv_tick_inc(510); lv_timer_handler();
+            assert(auto_light && manual == 76);
+            sample.light_ok = false;
+            lv_tick_inc(510); lv_timer_handler();
+            assert(manual == 76);
+            lv_event_send(toggle, LV_EVENT_CLICKED, NULL);
+            assert(!auto_light && manual == 80);
+            sample.light_ok = true;
+            lv_event_send(toggle, LV_EVENT_CLICKED, NULL);
+            lv_tick_inc(510); lv_timer_handler();
+            lv_refr_now(disp);
+        }
         if (e->button.gradient && i >= 2)
             assert(lv_obj_get_style_bg_grad_dir(button, 0) != LV_GRAD_DIR_NONE);
         char name[100];
@@ -102,6 +135,24 @@ static void test_views(const char *mode)
         fclose(fp);
         lv_obj_del(menu);
     }
+    sensor_manual_light();
+    assert(!auto_light);
+    lv_obj_t *bar = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar,460,40);
+    battery_icon_create(bar);
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(bar,0)), "86%"));
+    sample.percent=100;
+    battery_icon_update();
+    lv_obj_t *status=lv_label_create(bar);
+    lv_obj_set_style_text_font(status,&cjk_font_24,0);
+    lv_label_set_text(status,"WiFi开 BT开 59:59");
+    lv_obj_align(status,LV_ALIGN_LEFT_MID,138,0);
+    lv_obj_update_layout(bar);
+    assert(lv_obj_get_x(status)+lv_obj_get_width(status) < lv_obj_get_x(lv_obj_get_child(bar,0)));
+    sample.battery_ok = false;
+    battery_icon_update();
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(bar,0)), "--%"));
     const theme_home_tile_t *t=&s_theme.home.tiles[0];
     if(t->art_png) {
         uint8_t *rgba=NULL;

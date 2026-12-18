@@ -22,6 +22,7 @@
 #include "perf_monitor.h"
 #include "sys_diag.h"
 #include "app_router.h"
+#include "sensor_ui.h"
 #include "filemgr.h"
 #include "settings.h"
 #include "music_ui.h"
@@ -72,11 +73,12 @@ static void stat_timer_cb(lv_timer_t *t)
     }
     int64_t up = esp_timer_get_time() / 1000000;
     char buf[80];
-    snprintf(buf, sizeof(buf), "Wi-Fi %s  BT %s  %02d:%02d",
+    snprintf(buf, sizeof(buf), "WiFi%s BT%s %02d:%02d",
              settings_wifi_ready() ? "开" : "关",
              settings_bt_ready() ? "开" : "关",
              (int)((up / 60) % 60), (int)(up % 60));
     lv_label_set_text(s_stat, buf);
+    battery_icon_update();
 }
 
 static void about_close_cb(lv_event_t *e)
@@ -424,13 +426,13 @@ void home_init(void)
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t *title = lv_label_create(bar);
-    lv_label_set_text(title, "S31 桌面");
+    lv_label_set_text(title, "S31");
     lv_obj_set_style_text_color(title, C_ACCENT, 0);
     lv_obj_align(title, LV_ALIGN_LEFT_MID, 10, 0);
 
     lv_obj_t *pet = lv_btn_create(bar);
-    lv_obj_set_size(pet, 84, 34);
-    lv_obj_align(pet, LV_ALIGN_LEFT_MID, 114, 0);
+    lv_obj_set_size(pet, 72, 34);
+    lv_obj_align(pet, LV_ALIGN_LEFT_MID, 56, 0);
     lv_obj_set_style_bg_color(pet, lv_color_hex(0x463454), 0);
     lv_obj_t *pet_label = lv_label_create(pet);
     lv_label_set_text(pet_label, "桌宠");
@@ -440,7 +442,8 @@ void home_init(void)
     s_stat = lv_label_create(bar);
     lv_label_set_text(s_stat, "");
     lv_obj_set_style_text_color(s_stat, C_MUTED, 0);
-    lv_obj_align(s_stat, LV_ALIGN_RIGHT_MID, -8, 0);
+    lv_obj_align(s_stat, LV_ALIGN_LEFT_MID, 138, 0);
+    battery_icon_create(bar);
 
     /* 全屏 Tileview：应用页面左右滑动切换；磁贴坐标为屏幕坐标。 */
     s_tv = lv_tileview_create(s_home);

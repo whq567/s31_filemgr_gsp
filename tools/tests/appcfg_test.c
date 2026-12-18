@@ -445,6 +445,10 @@ static void test_long_values_and_reset(void)
     CHECK(!file_exists(TEST_BAK));
 
     /* 恢复默认值并持久化 */
+    appcfg_set_int("auto_light", 1);
+    appcfg_flush();
+    appcfg_init();
+    CHECK(appcfg_get_int("auto_light", 0) == 1);
     appcfg_set_int("brightness", 15);
     appcfg_set_int("volume", 33);
     appcfg_set_str("last_music", "/sdcard/x.mp3");
@@ -454,6 +458,7 @@ static void test_long_values_and_reset(void)
     appcfg_set_int("video_loop", 1);
     appcfg_set_int("video_max_h", 720);
     appcfg_reset_defaults();
+    CHECK(appcfg_get_int("auto_light", 1) == 0);
     CHECK(appcfg_get_int("brightness", 0) == 80);
     CHECK(appcfg_get_int("volume", 0) == 100);
     CHECK(appcfg_get_int("music_loop", 9) == 0);

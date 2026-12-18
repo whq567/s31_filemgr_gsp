@@ -28,6 +28,7 @@
 #include "nvs_flash.h"
 #include "sys_diag.h"
 #include "app_router.h"
+#include "sensor_ui.h"
 #include "nvs.h"
 #include "esp_check.h"
 #include <stdatomic.h>
@@ -155,6 +156,7 @@ static void radio_add_button(int id, lv_obj_t *page, lv_obj_t *scan)
 static void overlay_close(void)
 {
     if (s_quick) {
+        sensor_quick_bind(NULL);
         lv_obj_del(s_quick);
         s_quick = NULL;
         s_radio[RADIO_WIFI].quick = s_radio[RADIO_BT].quick = NULL;
@@ -1404,6 +1406,7 @@ static void bright_slider_cb(lv_event_t *e)
 {
     lv_obj_t *sl = lv_event_get_target(e);
     int v = lv_slider_get_value(sl);
+    sensor_manual_light();
     app_set_brightness(v);
     if (s_bright_lbl) {
         char b[16];
@@ -1463,6 +1466,7 @@ void settings_open_system(void)
     theme_menu_bind(s_system, "rescan", system_action_cb, THEME_HOME_ACTION_RESCAN);
     theme_menu_bind(s_system, "about", system_action_cb, THEME_HOME_ACTION_ABOUT);
     theme_menu_bind(s_system, "openQuick", system_action_cb, THEME_HOME_ACTION_SETTINGS);
+    sensor_settings_attach(s_system);
 }
 
 static lv_obj_t *quick_slider(const char *slider, const char *label, int value, lv_event_cb_t cb)
@@ -1483,6 +1487,7 @@ static void quick_panel_show(void)
     if (s_quick) return;
     s_quick = theme_menu_create(MENU_QUICK, backdrop_cb);
     s_bright_lbl = quick_slider("light", "lightValue", app_get_brightness(), bright_slider_cb);
+    sensor_quick_bind(s_quick);
     s_vol_lbl = quick_slider("sound", "soundValue", music_player_get_volume(), vol_slider_cb);
     s_radio[RADIO_WIFI].quick = theme_menu_bind(s_quick, "wifiPower", radio_click, RADIO_WIFI);
     s_radio[RADIO_BT].quick = theme_menu_bind(s_quick, "btPower", radio_click, RADIO_BT);
@@ -1709,6 +1714,7 @@ void settings_init(void)
     esp_err_t nvs_e = nvs_flash_init();
     if (nvs_e != ESP_OK) diag_event(DIAG_NVS_ERROR, nvs_e);
     cfg_load();
+    sensor_ui_start();
     lv_indev_t *ind = lv_indev_get_next(NULL);
     ESP_LOGI(TAG, "设置系统初始化 indev=%p", ind);
     lv_timer_create(pull_timer_cb, 30, NULL);

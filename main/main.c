@@ -36,6 +36,7 @@ void example_lvgl_unlock(void);
 #include "sys_diag.h"
 #include "pet_reply.h"
 #include "apps.h"
+#include "sensors.h"
 
 #include "lvgl.h"
 #include "lv_demos.h"
@@ -582,6 +583,7 @@ void app_main(void)
         appcfg_init();          /* 读取 /sdcard/config/settings.txt */
         lv_timer_create(config_tick, 1000, NULL);
         app_set_brightness(appcfg_get_int("brightness", 80));
+        sensors_start();
         music_player_set_volume(appcfg_get_int("volume", 100));
         ESP_LOGI(TAG, "亮度配置: %d%%", app_get_brightness());
         home_init();            /* 桌面（主界面） */
