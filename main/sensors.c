@@ -24,7 +24,8 @@ sensor_sample_t sensors_read(void)
 static i2c_master_dev_handle_t attach(i2c_master_bus_handle_t bus, uint8_t addr)
 {
     i2c_device_config_t cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr, .scl_speed_hz = 400000,
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr,
+        .scl_speed_hz = addr == 0x62 ? 100000 : 400000,
     };
     i2c_master_dev_handle_t dev = NULL;
     if (i2c_master_bus_add_device(bus, &cfg, &dev) != ESP_OK) {
@@ -47,13 +48,28 @@ static bool sensor_write(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val, 
 
 static bool battery(i2c_master_dev_handle_t dev, sensor_sample_t *s)
 {
-    // CW2015: read only. Never write a generic battery profile or reset the gauge.
+    // Only clear SLEEP. Never install an unverified cell profile or restart the gauge.
     // Match the board monitor's first transaction (VERSION before VCELL/SOC).
-    uint8_t raw[3], mode, version;
-    return reg_read(dev, 0x00, &version, 1) &&
-           reg_read(dev, 0x0a, &mode, 1) && !(mode & 0xc0) &&
-           reg_read(dev, 0x02, raw, 2) && reg_read(dev, 0x04, raw+2, 1) &&
-           battery_decode(raw, &s->millivolts, &s->percent);
+    uint8_t raw[3] = {0}, mode = 0, version = 0, config = 0;
+    bool ver = reg_read(dev, 0x00, &version, 1);
+    bool cell = reg_read(dev, 0x02, raw, 2);
+    bool charge = reg_read(dev, 0x04, raw+2, 1);
+    bool state = reg_read(dev, 0x0a, &mode, 1);
+    bool cfg = reg_read(dev, 0x08, &config, 1);
+    if (state && mode == 0xc0 && ver && cfg) {
+        bool sent = sensor_write(dev, 0x0a, 0, 2);
+        ESP_LOGI(TAG, "CW2015 wake from sleep: %s", sent ? "sent" : "failed");
+        // Discard the pre-wake zero sample and allow the gauge to settle.
+        return false;
+    }
+    unsigned adc = ((unsigned)raw[0] << 8) | raw[1];
+    bool ok = cell && charge && (!state || (mode & 0xc0) != 0xc0) &&
+              battery_decode(raw, &s->millivolts, &s->percent);
+    static unsigned samples;
+    if (samples++ < 4 || ok != s->battery_ok || (!ok && samples % 12 == 0))
+        ESP_LOGI(TAG, "CW2015 reads=%d%d%d%d%d ver=%02x cell=%u mv=%u soc=%u mode=%02x cfg=%02x valid=%d",
+                 ver, cell, charge, state, cfg, version, adc, (adc*305+500)/1000, raw[2], mode, config, ok);
+    return ok;
 }
 
 static bool mag_start(i2c_master_dev_handle_t dev)

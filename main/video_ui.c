@@ -1042,15 +1042,21 @@ static void video_tick(lv_timer_t *t)
         if (lv_tick_elaps(s_info_tick) >= 1500 && !lv_obj_has_flag(s_info_lbl, LV_OBJ_FLAG_HIDDEN))
             lv_obj_add_flag(s_info_lbl, LV_OBJ_FLAG_HIDDEN);
         static uint32_t last_tick, frames, first_seq, direct, last_dma, max_gap;
+        static uint32_t previous_ui, ui_gap;
+        uint32_t now_ui = lv_tick_get();
+        if (previous_ui && now_ui - previous_ui > ui_gap) ui_gap = now_ui - previous_ui;
+        previous_ui = now_ui;
         uint32_t elapsed = lv_tick_elaps(last_tick);
         if (!last_tick || elapsed > 6000 || seq < first_seq) {
             last_tick = lv_tick_get();
             frames = direct = last_dma = max_gap = 0;
+            ui_gap = 0;
             first_seq = seq;
         } else if (elapsed >= 5000) {
-            ESP_LOGI(TAG, "UI frames=%u dma=%u gap=%ums wifi=%d published=%u in %u ms", (unsigned)frames,
-                     (unsigned)direct, (unsigned)max_gap, wifi_on,
+            ESP_LOGI(TAG, "UI frames=%u dma=%u gap=%ums ui_gap=%ums wifi=%d published=%u in %u ms", (unsigned)frames,
+                     (unsigned)direct, (unsigned)max_gap, (unsigned)ui_gap, wifi_on,
                      (unsigned)(seq - first_seq), (unsigned)elapsed);
+            ui_gap = 0;
             last_tick = lv_tick_get();
             first_seq = seq;
             frames = direct = last_dma = max_gap = 0;

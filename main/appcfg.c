@@ -30,6 +30,11 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "appcfg.h"
+#include <stdatomic.h>
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 
 static const char *TAG = "appcfg";
 
@@ -98,11 +103,13 @@ static const char *const s_defaults[KV_COUNT] = {
 _Static_assert(sizeof(s_defaults) / sizeof(s_defaults[0]) == KV_COUNT,
                "appcfg default/value table size mismatch");
 
-/* 单线程复用行缓冲，避免在栈上放大数组。 */
+/* Only the active filesystem transaction uses this workspace. */
 static char s_io_line[CFG_LINE_BUF];
+static char snapshot[1536];
+static uint32_t revision, saved_revision;
 
 static bool s_dirty;
-static bool s_future_locked;
+static atomic_bool s_future_locked;
 static int64_t s_first_dirty_ms;
 static int64_t s_due_ms;
 static int64_t s_retry_at_ms;
@@ -473,6 +480,7 @@ static cfg_parse_result_t parse_config_file(const char *path, bool apply, parse_
 
 static void mark_dirty(void)
 {
+    ++revision;
     if (s_future_locked) {
         return;
     }
@@ -546,6 +554,19 @@ static bool copy_file(const char *src, const char *dst)
     return ok;
 }
 
+static bool take_snapshot(void)
+{
+    size_t used = 0;
+    for (size_t i = 0; i < KV_COUNT; ++i) {
+        size_t n = strlen(s_kv[i].val) + 1;
+        if (n > sizeof(snapshot) - used) return false;
+        memcpy(snapshot + used, s_kv[i].val, n);
+        used += n;
+    }
+    saved_revision = revision;
+    return true;
+}
+
 static bool write_temp_config(void)
 {
     FILE *f = fopen(CFG_TMP, "wb");
@@ -560,9 +581,11 @@ static bool write_temp_config(void)
     if (fwrite(CFG_HEADER_LINE, 1, header_len, f) != header_len) {
         ok = false;
     }
+    const char *value = snapshot;
     for (size_t i = 0; ok && i < KV_COUNT; i++) {
         int n = snprintf(s_io_line, sizeof(s_io_line), "%s=%s\n",
-                         s_kv[i].key, s_kv[i].val);
+                         s_kv[i].key, value);
+        value += strlen(value) + 1;
         if (n < 0 || (size_t)n >= sizeof(s_io_line)) {
             ok = false;
             break;
@@ -657,24 +680,68 @@ static bool save_all(void)
     return true;
 }
 
-static void maybe_save(bool force)
+static void complete_save(bool ok)
 {
-    if (!s_dirty || s_future_locked) {
-        return;
-    }
-    int64_t now = cfg_now_ms();
-    if (!force && (now < s_due_ms || now < s_retry_at_ms)) {
-        return;
-    }
-    if (save_all()) {
+    if (!ok) {
+        note_save_failure(cfg_now_ms());
+    } else if (saved_revision == revision) {
         s_dirty = false;
         s_backoff_ms = 0;
         s_retry_at_ms = 0;
         s_due_ms = 0;
         s_first_dirty_ms = 0;
-    } else {
-        note_save_failure(now);
     }
+}
+
+#ifdef ESP_PLATFORM
+// The UI owns the live settings. A single writer owns snapshot and s_io_line
+// from notification until publication of the result, including CRC and rename.
+static TaskHandle_t writer;
+enum { IDLE, WRITING, SAVED, FAILED };
+static atomic_int job;
+
+static void config_writer(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        int64_t start = cfg_now_ms();
+        bool ok = save_all();
+        ESP_LOGI(TAG, "Background save %s in %lld ms", ok ? "OK" : "failed",
+                 (long long)(cfg_now_ms() - start));
+        atomic_store(&job, ok ? SAVED : FAILED);
+    }
+}
+#endif
+
+static void maybe_save(bool force)
+{
+#ifdef ESP_PLATFORM
+    int result;
+    while ((result = atomic_load(&job)) == WRITING) {
+        if (!force) return;
+        vTaskDelay(1);
+    }
+    if (result != IDLE) {
+        complete_save(result == SAVED);
+        atomic_store(&job, IDLE);
+    }
+#endif
+    if (!s_dirty || s_future_locked) return;
+    int64_t now = cfg_now_ms();
+    if (!force && (now < s_due_ms || now < s_retry_at_ms)) return;
+    if (!take_snapshot()) {
+        note_save_failure(now);
+        return;
+    }
+#ifdef ESP_PLATFORM
+    if (!force && writer) {
+        atomic_store(&job, WRITING);
+        xTaskNotifyGive(writer);
+        return;
+    }
+#endif
+    complete_save(save_all());
 }
 
 static bool promote_tmp_to_main(void)
@@ -756,6 +823,11 @@ static void reset_runtime_state(void)
 
 void appcfg_init(void)
 {
+#ifdef ESP_PLATFORM
+    if (writer) maybe_save(true);
+    else if (xTaskCreate(config_writer, "cfg_save", 5120, NULL, 2, &writer) != pdPASS)
+        ESP_LOGW(TAG, "No config worker, using synchronous saves");
+#endif
     reset_runtime_state();
     cfg_mkdir(CFG_DIR);
 
