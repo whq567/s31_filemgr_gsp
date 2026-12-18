@@ -13,7 +13,8 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
-#include "freertos/timers.h"
+#include "bt_link.h"
+#include "sys_diag.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -36,12 +37,12 @@ static const char *TAG = "music_bt";
 
 typedef struct {
     uint16_t event;
-    void *param;
+    esp_a2d_cb_param_t param;
 } bt_msg_t;
 
 static QueueHandle_t s_queue = NULL;
 static TaskHandle_t s_task = NULL;
-static TimerHandle_t s_timer = NULL;
+
 /* 保留一个工作队列，切换电源只重建协议。关机前先让工作任务停止重连。 */
 static atomic_bool s_inited;
 static EventGroupHandle_t s_events;
@@ -52,11 +53,23 @@ enum {
 };
 
 static atomic_int s_conn_state = 0;   /* 0=未连接 1=连接中 2=已连接 3=播放中 */
-static esp_bd_addr_t s_bda;
-static bool s_bda_valid = false;
-static int64_t s_connect_ts = 0;
-static int s_connect_retry = 0;
-static bool s_want_conn = false;
+static bt_link_t s_link; // mutated only on the audio worker
+static atomic_uint s_retries;
+static atomic_bool s_stalled;
+static portMUX_TYPE s_peer_lock = portMUX_INITIALIZER_UNLOCKED;
+static esp_bd_addr_t s_peer;
+static bool s_peer_valid;
+
+bool music_bt_is_current(const uint8_t *addr)
+{
+    portENTER_CRITICAL(&s_peer_lock);
+    bool match = addr && s_peer_valid && !memcmp(s_peer, addr, 6);
+    portEXIT_CRITICAL(&s_peer_lock);
+    return match && music_bt_connected();
+}
+
+unsigned music_bt_retries(void) { return s_retries; }
+
 static int64_t s_last_pcm_us, s_media_request_us;
 
 static bool audio_pending(void)
@@ -64,22 +77,12 @@ static bool audio_pending(void)
     return pet_reply_playing() || (!music_player_is_paused() && music_player_buffer_bytes() > 0);
 }
 
-// Only the BT worker mutates the active link and the requested destination.
-static esp_bd_addr_t s_target;
-static bool s_closing;
-static int64_t s_retry_at;
-
 static bool post_event(uint16_t event, const void *param, size_t len)
 {
-    if (!s_queue || !s_inited) return false;
+    if (!s_queue || !s_inited || len > sizeof(esp_a2d_cb_param_t)) return false;
     bt_msg_t m = {.event = event};
-    if (len && param) {
-        m.param = malloc(len);
-        if (!m.param) return false;
-        memcpy(m.param, param, len);
-    }
+    if (len && param) memcpy(&m.param, param, len);
     if (xQueueSend(s_queue, &m, pdMS_TO_TICKS(10)) == pdTRUE) return true;
-    free(m.param);
     ESP_LOGW(TAG, "BT queue full: %u", event);
     return false;
 }
@@ -89,7 +92,7 @@ static int32_t a2d_data_cb(uint8_t *buf, int32_t len)
     if (len < 0) {
         return 0;   /* flush 请求 */
     }
-    if (!s_inited || !buf || len == 0) {
+    if (!s_inited || s_conn_state < 2 || !buf || len == 0) {
         return 0;
     }
     int32_t pet = pet_audio_read(buf, len);
@@ -103,6 +106,13 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
         return;
     }
     if (event == ESP_A2D_CONNECTION_STATE_EVT && param) {
+        portENTER_CRITICAL(&s_peer_lock);
+        bool relevant = !s_peer_valid || !memcmp(s_peer, param->conn_stat.remote_bda, 6);
+        portEXIT_CRITICAL(&s_peer_lock);
+        if (!relevant) {
+            post_event((uint16_t)event, param, sizeof(*param));
+            return;
+        }
         if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             xEventGroupClearBits(s_events, LINK_UP);
             xEventGroupSetBits(s_events, LINK_DOWN);
@@ -126,41 +136,47 @@ static void avrc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *par
         xEventGroupSetBits(s_events, AVRC_DOWN);
 }
 
-static bool selected_link(void)
+static void link_event(bt_link_event_t event, uint8_t *addr)
 {
-    return s_bda_valid && !s_closing && s_want_conn && !memcmp(s_target, s_bda, 6);
-}
-
-static void retry_later(void)
-{
-    if (!s_want_conn || s_connect_retry >= 3) {
-        if (s_want_conn) settings_bt_result(s_target, false);
-        s_want_conn = false;
-        s_conn_state = 0;
-        return;
+    int64_t now = esp_timer_get_time();
+    bt_link_action_t cmd = bt_link_step(&s_link, event, addr, now, settings_bt_scanning());
+    if (cmd == BT_ACT_CONNECT) {
+        xEventGroupClearBits(s_events, LINK_UP | LINK_DOWN);
+        portENTER_CRITICAL(&s_peer_lock);
+        memcpy(s_peer,s_link.active,6);
+        s_peer_valid = true;
+        portEXIT_CRITICAL(&s_peer_lock);
+        esp_err_t rc = esp_a2d_source_connect(s_link.active);
+        ESP_LOGI(TAG, "A2DP dial %u: %s", s_link.retries+1, esp_err_to_name(rc));
+        if (rc != ESP_OK)
+            cmd = bt_link_step(&s_link, BT_LINK_CONNECT_ERROR, NULL, now, false);
+    } else if (cmd == BT_ACT_DISCONNECT) {
+        if (esp_a2d_source_disconnect(s_link.active) != ESP_OK)
+            cmd = bt_link_step(&s_link, BT_LINK_DISCONNECT_ERROR, NULL, now, false);
+    } else if (cmd == BT_ACT_REJECT) {
+        esp_a2d_source_disconnect(addr);
     }
-    s_conn_state = 1;
-    s_retry_at = esp_timer_get_time() + (1000000LL << s_connect_retry++);
-}
-
-static void start_target(void)
-{
-    if (!s_want_conn || s_bda_valid || settings_bt_scanning() || !s_inited) return;
-    memcpy(s_bda, s_target, 6);
-    s_connect_ts = esp_timer_get_time();
-    s_conn_state = 1;
-    esp_err_t result = esp_a2d_source_connect(s_bda);
-    ESP_LOGI(TAG, "A2DP connect attempt %d: %s", s_connect_retry + 1, esp_err_to_name(result));
-    s_bda_valid = result == ESP_OK;
-    if (!s_bda_valid) retry_later();
-}
-
-static void close_link(void)
-{
-    if (!s_bda_valid || s_closing) return;
-    s_closing = esp_a2d_source_disconnect(s_bda) == ESP_OK;
-    s_connect_ts = esp_timer_get_time();
-    if (!s_closing) ESP_LOGW(TAG, "A2DP disconnect request failed");
+    if (event != BT_LINK_TICK || !s_link.valid || cmd != BT_ACT_NONE) {
+        portENTER_CRITICAL(&s_peer_lock);
+        s_peer_valid = s_link.valid;
+        memcpy(s_peer, s_link.active, 6);
+        portEXIT_CRITICAL(&s_peer_lock);
+    }
+    s_stalled = s_link.stalled;
+    s_retries = s_link.retries;
+    if (!s_link.connected) s_conn_state = s_link.want ? 1 : 0;
+    if (cmd == BT_ACT_READY) {
+        if (s_conn_state < 2) {
+            s_conn_state = 2;
+            s_media_request_us = 0;
+            s_last_pcm_us = now;
+        }
+        settings_bt_result(s_link.active, true);
+    } else if (cmd == BT_ACT_FAILED) {
+        diag_event(DIAG_BT_FAILURE, s_link.stalled ? -1 : (int)s_link.retries);
+        ESP_LOGW(TAG, "A2DP stopped retrying: stalled=%d", s_link.stalled);
+        settings_bt_result(s_link.target, false);
+    }
 }
 
 static void handle_event(uint16_t event, void *param)
@@ -168,57 +184,20 @@ static void handle_event(uint16_t event, void *param)
     esp_a2d_cb_param_t *a2d = (esp_a2d_cb_param_t *)param;
 
     switch (event) {
-    case ESP_A2D_CONNECTION_STATE_EVT:
-        if (!a2d) {
-            break;
-        }
-        if (s_bda_valid && memcmp(s_bda, a2d->conn_stat.remote_bda, 6)) {
-            if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED)
-                esp_a2d_source_disconnect(a2d->conn_stat.remote_bda);
-            break;
-        }
-        if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-            if (!s_bda_valid) break;
-            const bool switching = s_want_conn && memcmp(s_target, s_bda, 6);
-            s_bda_valid = s_closing = false;
-            if (switching) {
-                s_retry_at = esp_timer_get_time() + 300000;
-                s_conn_state = 1;
-            } else retry_later();
-            break;
-        }
-        if (!s_bda_valid) {
-            memcpy(s_bda, a2d->conn_stat.remote_bda, 6);
-            s_bda_valid = true;
-            s_connect_ts = esp_timer_get_time();
-            if (!s_want_conn) {
-                memcpy(s_target, s_bda, 6);
-                s_want_conn = true;
-            }
-        }
-        if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
-            // Bluedroid can ignore disconnect while OPENING. Close again once connected.
-            s_closing = false;
-            if (!selected_link()) {
-                close_link();
-                break;
-            }
-            s_conn_state = 2;
-            s_connect_retry = 0;
-            settings_bt_result(s_bda, true);
-            s_media_request_us = 0;
-            s_last_pcm_us = esp_timer_get_time();
-        } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTING) {
-            s_conn_state = 1;
-        } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTING) {
-            s_closing = true;
-            s_connect_ts = esp_timer_get_time();
-            s_conn_state = 1;
+    case ESP_A2D_CONNECTION_STATE_EVT: {
+        uint8_t *addr = a2d->conn_stat.remote_bda;
+        switch (a2d->conn_stat.state) {
+        case ESP_A2D_CONNECTION_STATE_CONNECTED: link_event(BT_LINK_UP, addr); break;
+        case ESP_A2D_CONNECTION_STATE_DISCONNECTED: link_event(BT_LINK_DOWN, addr); break;
+        case ESP_A2D_CONNECTION_STATE_CONNECTING: link_event(BT_LINK_CONNECTING, addr); break;
+        case ESP_A2D_CONNECTION_STATE_DISCONNECTING: link_event(BT_LINK_CLOSING, addr); break;
+        default: break;
         }
         break;
+    }
 
     case ESP_A2D_AUDIO_STATE_EVT:
-        if (!a2d || !selected_link() || memcmp(s_bda, a2d->audio_stat.remote_bda, 6)) {
+        if (!a2d || !s_link.connected || memcmp(s_link.active, a2d->audio_stat.remote_bda, 6)) {
             break;
         }
         if (a2d->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED) {
@@ -234,7 +213,7 @@ static void handle_event(uint16_t event, void *param)
         break;
 
     case ESP_A2D_MEDIA_CTRL_ACK_EVT:
-        if (!a2d || !selected_link() || s_conn_state < 2) {
+        if (!a2d || !s_link.connected || s_conn_state < 2) {
             break;
         }
         if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY &&
@@ -258,19 +237,8 @@ static void handle_event(uint16_t event, void *param)
 
     case BT_EVT_HEARTBEAT: {
         const int64_t now = esp_timer_get_time();
-        if (s_bda_valid && (s_closing || s_conn_state < 2) && now - s_connect_ts > 18000000) {
-            if (s_closing && !(xEventGroupGetBits(s_events) & LINK_UP)) {
-                bool switching = s_want_conn && memcmp(s_target, s_bda, 6);
-                s_bda_valid = s_closing = false;
-                if (switching) start_target();
-                else retry_later();
-            } else {
-                s_closing = false;
-                close_link();
-            }
-        } else if (!s_bda_valid && s_want_conn && now >= s_retry_at) {
-            start_target();
-        } else if (s_conn_state >= 2 && selected_link() && !s_closing) {
+        link_event(BT_LINK_TICK, NULL);
+        if (s_link.connected && s_conn_state >= 2) {
             bool pending = audio_pending();
             if (pending) s_last_pcm_us = now;
             if (now - s_media_request_us >= 1200000) {
@@ -288,24 +256,10 @@ static void handle_event(uint16_t event, void *param)
     }
 
     case BT_EVT_CONNECT:
-        if (!param) break;
-        memcpy(s_target, param, 6);
-        s_want_conn = true;
-        s_connect_retry = 0;
-        s_retry_at = 0;
-        if (selected_link()) {
-            if (s_conn_state >= 2) settings_bt_result(s_bda, true);
-            break;
-        }
-        s_conn_state = 1;
-        if (s_bda_valid) close_link();
-        else start_target();
+        link_event(BT_LINK_SELECT, param);
         break;
-
     case BT_EVT_DISCONNECT:
-        s_want_conn = false;
-        if (s_bda_valid) close_link();
-        else s_conn_state = 0;
+        link_event(BT_LINK_CANCEL, NULL);
         break;
 
     default:
@@ -317,35 +271,42 @@ static void music_bt_task(void *arg)
 {
     (void)arg;
     bt_msg_t m;
-    while (xQueueReceive(s_queue, &m, portMAX_DELAY) == pdTRUE) {
+    int64_t last = 0;
+    for (;;) {
+        // No heartbeat messages competing with connection events for queue slots.
+        bool tick = s_inited && (s_link.valid || s_link.want);
+        bool got = xQueueReceive(s_queue, &m, tick ? pdMS_TO_TICKS(100) : portMAX_DELAY) == pdTRUE;
+        if (!got) {
+            if (s_inited) handle_event(BT_EVT_HEARTBEAT, NULL);
+            last = esp_timer_get_time();
+            continue;
+        }
         if (m.event == BT_EVT_QUIESCE) {
-            s_want_conn = false;
-            s_connect_retry = 0;
-            if (s_bda_valid && s_conn_state != 0) {
+            if (s_link.valid) {
                 /* Bluedroid 在 OPENING 阶段忽略断开请求。等在途连接结束后再断开。 */
                 EventBits_t link = xEventGroupWaitBits(s_events, LINK_DOWN | LINK_UP,
                                                        pdFALSE, pdFALSE, pdMS_TO_TICKS(6000));
-                if (link & LINK_UP) esp_a2d_source_disconnect(s_bda);
+                if (link & LINK_UP) esp_a2d_source_disconnect(s_link.active);
                 if (!link) ESP_LOGW(TAG, "等待蓝牙连接结束超时");
             } else {
                 xEventGroupSetBits(s_events, LINK_DOWN);
             }
             s_conn_state = 0;
-            s_bda_valid = s_closing = false;
+            s_link = (bt_link_t){0};
+            s_retries = 0;
+            s_stalled = false;
+            portENTER_CRITICAL(&s_peer_lock);
+            s_peer_valid = false;
+            portEXIT_CRITICAL(&s_peer_lock);
             xEventGroupSetBits(s_events, QUIESCED);
         } else if (s_inited) {
-            handle_event(m.event, m.param);
-        }
-        if (m.param) {
-            free(m.param);
+            handle_event(m.event, &m.param);
+            if (esp_timer_get_time() - last >= 100000) {
+                handle_event(BT_EVT_HEARTBEAT, NULL);
+                last = esp_timer_get_time();
+            }
         }
     }
-}
-
-static void heartbeat_cb(TimerHandle_t t)
-{
-    (void)t;
-    post_event(BT_EVT_HEARTBEAT, NULL, 0);
 }
 
 static bool wait_event(EventBits_t bit, int ms)
@@ -360,12 +321,10 @@ bool music_bt_init(void)
 {
     if (s_inited) return true;
     if (!s_events) s_events = xEventGroupCreate();
-    if (!s_queue) s_queue = xQueueCreate(10, sizeof(bt_msg_t));
+    if (!s_queue) s_queue = xQueueCreate(16, sizeof(bt_msg_t));
     if (!s_queue || !s_events) return false;
     if (!s_task && xTaskCreate(music_bt_task, "music_bt", 4096, NULL, 8, &s_task) != pdPASS)
         return false;
-    if (!s_timer) s_timer = xTimerCreate("music_hb", pdMS_TO_TICKS(100), pdTRUE, NULL, heartbeat_cb);
-    if (!s_timer) return false;
 
     xEventGroupClearBits(s_events, QUIESCED | LINK_DOWN | LINK_UP | AVRC_DOWN | AUDIO_DOWN | AUDIO_UP);
     if (esp_avrc_ct_register_callback(avrc_ct_cb) != ESP_OK ||
@@ -377,7 +336,6 @@ bool music_bt_init(void)
     if (!wait_event(AUDIO_UP, 3000) || esp_a2d_source_register_data_callback(a2d_data_cb) != ESP_OK)
         return false;
     s_inited = true;
-    xTimerStart(s_timer, portMAX_DELAY);
     ESP_LOGI(TAG, "蓝牙音频已初始化");
     return true;
 }
@@ -385,7 +343,6 @@ bool music_bt_init(void)
 void music_bt_shutdown(void)
 {
     if (atomic_exchange(&s_inited, false)) {
-        xTimerStop(s_timer, portMAX_DELAY);
         bt_msg_t fence = {.event = BT_EVT_QUIESCE};
         xQueueSend(s_queue, &fence, portMAX_DELAY);
         xEventGroupWaitBits(s_events, QUIESCED, pdTRUE, pdTRUE, portMAX_DELAY);
@@ -420,6 +377,8 @@ bool music_bt_connected(void)
 const char *music_bt_state_str(void)
 {
     if (!settings_bt_ready()) return "已关闭";
+    if (s_stalled) return "请重启蓝牙";
+    if (s_conn_state == 1 && s_retries) return "重连中";
     switch (s_conn_state) {
     case 0:
         return "未连接";
@@ -433,3 +392,5 @@ const char *music_bt_state_str(void)
         return "?";
     }
 }
+
+bool music_bt_connecting(void) { return s_inited && s_conn_state == 1; }

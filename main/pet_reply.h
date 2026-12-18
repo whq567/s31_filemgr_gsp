@@ -6,6 +6,7 @@
 #define PET_REPLY_TEXT 448
 void pet_reply_context(unsigned generation);
 bool pet_reply_playing(void);
+void pet_reply_reap(void);
 void pet_reply_discard(unsigned generation);
 bool pet_tts_probe(void);
 bool pet_reply_say(const char *text, int fallback, unsigned generation);

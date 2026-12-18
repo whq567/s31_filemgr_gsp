@@ -33,6 +33,9 @@ int main(int argc, char **argv)
 
     pet_care_t care;
     pet_progress_t invalid = {101, 0, 0, 0};
+    assert(!pet_progress_valid(NULL) && !pet_progress_valid(&invalid));
+    assert(!pet_progress_valid(&(pet_progress_t){0, 0, 0, 101}));
+    assert(pet_progress_valid(&(pet_progress_t){100, 100, 100, 100}));
     pet_care_init(&care, &invalid, 100);
     assert(care.progress.satiety == 65);
     unsigned retry = 0;

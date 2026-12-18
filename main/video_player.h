@@ -16,7 +16,6 @@
 extern "C" {
 #endif
 
-#define VIDEO_MAX_FILES   64
 /* Read the existing chip sensor. Returns -100 when unavailable. */
 float video_chip_temperature(void);
 #define VIDEO_PATH_MAX    320
@@ -28,7 +27,8 @@ float video_chip_temperature(void);
 typedef struct {
     char path[VIDEO_PATH_MAX];
     uint32_t size;
-    uint8_t parts;
+    uint32_t stamp;
+    uint16_t parts;
 } video_file_t;
 
 typedef struct {
@@ -48,6 +48,7 @@ void video_player_init(void);
 
 /** 重新扫描 .avi 文件 */
 int video_player_scan(void);
+bool video_player_scan_incomplete(void);
 void video_file_title(const video_file_t *file, char title[VIDEO_PATH_MAX]);
 
 /** 获取已扫描列表（PSRAM） */
@@ -58,6 +59,7 @@ const video_file_t *video_player_files(int *count);
  * @param max_height 最大允许的源分辨率高度（240/360/480/720）
  * @param info      可选，输出视频信息
  */
+esp_err_t video_player_play_from(const char *path, uint32_t max_height, video_info_t *info, uint32_t ms);
 esp_err_t video_player_play(const char *path, uint32_t max_height, video_info_t *info);
 
 void video_player_stop(void);

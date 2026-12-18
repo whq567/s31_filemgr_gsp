@@ -11,9 +11,16 @@
 #include "lvgl.h"
 
 #include "video_ui.h"
+#include "media_rows.h"
+#include "video_history.h"
 #include "video_player.h"
 #include "video_lcd.h"
+#include "perf_monitor.h"
 #include "music_bt.h"
+#include "bt_pause.h"
+#include "app_router.h"
+#include "sys_diag.h"
+static bt_pause_t s_bt_pause;
 #include "music_player.h"
 #include "music_ui.h"
 #include "settings.h"
@@ -232,6 +239,7 @@ static void video_bg_clear_images(void)
     for (int i = 0; i < 3; i++) {
         if (imgs[i]) {
             lv_obj_add_flag(imgs[i], LV_OBJ_FLAG_HIDDEN);
+            if (lv_img_get_src(imgs[i])) lv_img_set_src(imgs[i], NULL);
         }
     }
 }
@@ -450,13 +458,43 @@ static void show_msg(const char *text)
 }
 
 /* ---------------- 视频列表 ---------------- */
-static void video_ui_play_index(int idx);
+static media_rows_t s_rows;
+static lv_obj_t *s_list_title;
+static video_history_t s_history;
+static uint32_t s_checkpoint_tick;
+
+static uint64_t movie_id(int i)
+{
+    const video_file_t *f = &s_files[i];
+    return video_identity(f->path, f->size, f->stamp, f->parts);
+}
+
+static void store_position(int idx, uint32_t pos, uint32_t dur)
+{
+    if (idx < 0 || idx >= s_file_cnt || !history_update(&s_history, movie_id(idx), pos, dur)) return;
+    char encoded[VIDEO_HISTORY_LENGTH];
+    history_encode(&s_history, encoded);
+    appcfg_set_str("video_history", encoded);
+}
+
+static void checkpoint(void)
+{
+    if (!s_playing || s_cur < 0 || video_player_error()[0]) return;
+    uint32_t dur = video_player_duration_ms();
+    uint32_t pos = video_player_position_ms();
+    if (video_player_finished()) store_position(s_cur, 0, 0);
+    else if (dur && pos >= 1000) store_position(s_cur, pos, dur);
+    s_checkpoint_tick = lv_tick_get();
+}
+
+static void start_movie(int idx, bool restart);
+static void video_ui_play_index(int idx) { start_movie(idx, false); }
 
 static void list_row_cb(lv_event_t *e)
 {
     lv_obj_t *b = lv_event_get_target(e);
     int idx = (int)(intptr_t)lv_obj_get_user_data(b);
-    video_ui_play_index(idx);
+    start_movie(idx, lv_event_get_code(e) == LV_EVENT_LONG_PRESSED);
     if (s_list_page) {
         lv_obj_add_flag(s_list_page, LV_OBJ_FLAG_HIDDEN);
     }
@@ -499,55 +537,47 @@ static void list_scroll_cb(lv_event_t *e)
     }
 }
 
-static void list_sync(void)
+static void bind_movie(lv_obj_t *label, int i)
 {
-    if (!s_list || !s_files) return;
-    // The scan order is fixed until a rescan. Keep scroll position on return.
-    int count = (int)lv_obj_get_child_cnt(s_list);
-    if (count == s_file_cnt) return;
-    while (count > s_file_cnt) lv_obj_del(lv_obj_get_child(s_list, --count));
-    for (int i = 0; i < s_file_cnt; ++i) {
-        char nm[VIDEO_PATH_MAX];
-        video_file_title(&s_files[i], nm);
-        lv_obj_t *row = lv_obj_get_child(s_list, i);
-        if (!row) {
-            row = lv_btn_create(s_list);
-            lv_obj_remove_style_all(row);
-            lv_obj_set_size(row, 440, 56);
-            lv_obj_set_pos(row, 2, i * 62);
-            lv_obj_set_style_bg_color(row, C_BTN, 0);
-            lv_obj_set_style_bg_color(row, C_ACCENT, LV_STATE_PRESSED);
-            lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-            lv_obj_set_style_radius(row, 12, 0);
-            lv_obj_set_user_data(row, (void *)(intptr_t)i);
-            lv_obj_add_event_cb(row, list_row_cb, LV_EVENT_CLICKED, NULL);
-            lv_obj_t *label = lv_label_create(row);
-            lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
-            lv_obj_set_size(label, 400, cjk_font_24.line_height);
-            lv_obj_set_style_text_font(label, &cjk_font_24, 0);
-            lv_obj_set_style_text_color(label, lv_color_white(), 0);
-            lv_obj_align(label, LV_ALIGN_LEFT_MID, 16, 0);
-        }
-        lv_label_set_text(lv_obj_get_child(row, 0), nm);
+    char nm[VIDEO_PATH_MAX];
+    video_file_title(&s_files[i], nm);
+    int slot = history_find(&s_history, movie_id(i));
+    if (slot < 0) lv_label_set_text(label, nm);
+    else {
+        video_record_t r = s_history.records[slot];
+        lv_label_set_text_fmt(label, "%u%%  %s", (unsigned)(r.pos * 100u / r.dur), nm);
     }
 }
 
-static void video_ui_play_index(int idx)
+static void list_sync(void)
 {
-    if (idx < 0 || idx >= s_file_cnt) {
-        return;
-    }
+    checkpoint();
+    lv_label_set_text_fmt(s_list_title, "视频 %d%s   长按从头播放", s_file_cnt,
+                          video_player_scan_incomplete() ? " (部分)" : "");
+    media_rows_refresh(&s_rows, s_file_cnt, true);
+}
+
+static void start_movie(int idx, bool restart)
+{
+    if (idx < 0 || idx >= s_file_cnt) return;
+    checkpoint();
+    int slot = history_find(&s_history, movie_id(idx));
+    uint32_t ms = (!restart && slot >= 0) ? s_history.records[slot].pos * 1000u : 0;
     music_ui_stop_playback();   /* 音乐/视频互斥：先终止音乐 */
     s_playing = false;
     video_info_t info;
-    esp_err_t e = video_player_play(s_files[idx].path, s_limit_h, &info);
+    esp_err_t e = video_player_play_from(s_files[idx].path, s_limit_h, &info, ms);
     if (e != ESP_OK) {
+        diag_event(DIAG_VIDEO_ERROR, e);
         s_cur = -1;
         show_msg(video_player_error());
         return;
     }
     s_cur = idx;
+    if (restart) store_position(idx, 0, 0);
+    s_checkpoint_tick = lv_tick_get();
     s_playing = true;
+    s_bt_pause = (bt_pause_t){.up = music_bt_connected()};
     lv_obj_add_flag(s_img, LV_OBJ_FLAG_HIDDEN);
 
     char nm[VIDEO_PATH_MAX];
@@ -560,7 +590,8 @@ static void video_ui_play_index(int idx)
              (unsigned long)(info.fps_x100 / 100), (unsigned long)(info.fps_x100 % 100),
              info.has_audio ? "含音频" : "无音频");
     s_info_tick = lv_tick_get();
-    lv_label_set_text(s_info_lbl, b);
+    if (ms) lv_label_set_text_fmt(s_info_lbl, "继续 %u:%02u", (unsigned)(ms/60000), (unsigned)(ms/1000%60));
+    else lv_label_set_text(s_info_lbl, b);
     lv_obj_clear_flag(s_info_lbl, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -581,7 +612,9 @@ static void play_cb(lv_event_t *e)
         video_ui_play_index(s_cur);
         return;
     }
+    s_bt_pause.held = false;
     video_player_set_pause(!video_player_is_paused());
+    if (video_player_is_paused()) checkpoint();
 }
 
 
@@ -657,6 +690,14 @@ static void ctrl_show(void)
 static void ctrl_timer_cb(lv_timer_t *t)
 {
     (void)t;
+    if (!s_dragging) {
+        int action = bt_pause_step(&s_bt_pause, music_bt_connected(), music_bt_connecting(),
+            s_playing && !video_player_finished(), video_player_is_paused(), lv_tick_get());
+        if (action != BT_KEEP) {
+            video_player_set_pause(action == BT_PAUSE);
+            if (action == BT_PAUSE) checkpoint();
+        }
+    }
     uint32_t now = lv_tick_get();
     if (s_ctrl_show_at && (int32_t)(now - s_ctrl_show_at) >= 0) {
         s_ctrl_show_at = 0;
@@ -840,8 +881,7 @@ static void list_cb(lv_event_t *e)
 static void home_cb(lv_event_t *e)
 {
     (void)e;
-    video_ui_hide();
-    home_show();
+    app_open(APP_HOME);
 }
 
 /* ---------------- 定时刷新 ---------------- */
@@ -859,6 +899,7 @@ static void seek_bar_cb(lv_event_t *e)
     uint32_t ms = (uint32_t)((uint64_t)val * dur / 1000);
     if (code == LV_EVENT_PRESSED) {
         s_dragging = true;
+        s_bt_pause.held = false;
         s_ignore_release = false;
         if (s_cur >= 0 && !video_player_finished()) {
             s_drag_resume = !video_player_is_paused();
@@ -903,6 +944,7 @@ static void seek_bar_cb(lv_event_t *e)
         s_drag_resume = false;
         ESP_LOGI(TAG, "拖动结束: %u ms resume=%d", (unsigned)ms, (int)resume);
         if (video_player_seek(ms) == ESP_OK) {
+            store_position(s_cur, ms, dur);
             s_playing = true;
             if (resume) {
                 video_player_set_pause(false);
@@ -954,6 +996,8 @@ static void video_tick(lv_timer_t *t)
     if (!s_page || lv_obj_has_flag(s_page, LV_OBJ_FLAG_HIDDEN)) {
         return;
     }
+    if (s_playing && !s_dragging && (video_player_finished() || lv_tick_elaps(s_checkpoint_tick) >= 15000))
+        checkpoint();
     // Only the newest frame is needed once the opaque playlist closes.
     if (s_list_page && !lv_obj_has_flag(s_list_page, LV_OBJ_FLAG_HIDDEN)) return;
     /* 蓝牙状态文字无需跟随 30ms 视频刷新，约 1 秒更新一次即可 */
@@ -994,18 +1038,25 @@ static void video_tick(lv_timer_t *t)
     const uint8_t *data = NULL;
     uint32_t w = 0, h = 0, seq = 0;
     if (video_player_poll_frame(&data, &w, &h, &seq)) {
-        if (mjpeg && lv_tick_elaps(s_info_tick) >= 1500 && !lv_obj_has_flag(s_info_lbl, LV_OBJ_FLAG_HIDDEN))
+        perf_ui_frame();
+        if (lv_tick_elaps(s_info_tick) >= 1500 && !lv_obj_has_flag(s_info_lbl, LV_OBJ_FLAG_HIDDEN))
             lv_obj_add_flag(s_info_lbl, LV_OBJ_FLAG_HIDDEN);
         static uint32_t last_tick, frames, first_seq, direct, last_dma, max_gap;
+        static uint32_t previous_ui, ui_gap;
+        uint32_t now_ui = lv_tick_get();
+        if (previous_ui && now_ui - previous_ui > ui_gap) ui_gap = now_ui - previous_ui;
+        previous_ui = now_ui;
         uint32_t elapsed = lv_tick_elaps(last_tick);
         if (!last_tick || elapsed > 6000 || seq < first_seq) {
             last_tick = lv_tick_get();
             frames = direct = last_dma = max_gap = 0;
+            ui_gap = 0;
             first_seq = seq;
         } else if (elapsed >= 5000) {
-            ESP_LOGI(TAG, "UI frames=%u dma=%u gap=%ums wifi=%d published=%u in %u ms", (unsigned)frames,
-                     (unsigned)direct, (unsigned)max_gap, wifi_on,
+            ESP_LOGI(TAG, "UI frames=%u dma=%u gap=%ums ui_gap=%ums wifi=%d published=%u in %u ms", (unsigned)frames,
+                     (unsigned)direct, (unsigned)max_gap, (unsigned)ui_gap, wifi_on,
                      (unsigned)(seq - first_seq), (unsigned)elapsed);
+            ui_gap = 0;
             last_tick = lv_tick_get();
             first_seq = seq;
             frames = direct = last_dma = max_gap = 0;
@@ -1037,6 +1088,7 @@ static void video_tick(lv_timer_t *t)
             if (last_dma && now-last_dma > max_gap) max_gap = now-last_dma;
             last_dma = now;
             ++direct;
+            perf_dma_frame();
         } else {
             lv_obj_invalidate(s_img);
         }
@@ -1084,7 +1136,7 @@ static void video_tick(lv_timer_t *t)
             s_set_page && lv_obj_has_flag(s_set_page, LV_OBJ_FLAG_HIDDEN) &&
             s_menu && lv_obj_has_flag(s_menu, LV_OBJ_FLAG_HIDDEN)) {
             ESP_LOGI(TAG, "循环播放：重新开始");
-            video_ui_play_index(s_cur);
+            start_movie(s_cur, true);
         } else if (!s_loop_on) {
             s_playing = false;
         }
@@ -1108,7 +1160,7 @@ static void set_bt_cb(lv_event_t *e)
     if (s_set_page) {
         lv_obj_add_flag(s_set_page, LV_OBJ_FLAG_HIDDEN);
     }
-    settings_open_bt_audio();
+    app_open(APP_BT_AUDIO);
 }
 
 static void build_settings_page(void)
@@ -1432,8 +1484,8 @@ static void video_custom_event_cb(lv_event_t *e)
     case THEME_ACTION_VIDEO_FIT:       apply_fit_mode(!s_stretch); break;
     case THEME_ACTION_VIDEO_RES:       cycle_resolution();       break;
     case THEME_ACTION_LOOP_CYCLE:      apply_loop_mode(!s_loop_on); break;
-    case THEME_ACTION_VOLUME:          settings_open_panel();    break;
-    case THEME_ACTION_BLUETOOTH:       settings_open_bt_audio(); break;
+    case THEME_ACTION_VOLUME:          app_open(APP_QUICK);    break;
+    case THEME_ACTION_BLUETOOTH:       app_open(APP_BT_AUDIO); break;
     case THEME_ACTION_PREV:            prev_cb(NULL);            break;
     case THEME_ACTION_PLAY_PAUSE:      play_cb(NULL);            break;
     case THEME_ACTION_NEXT:            next_cb(NULL);            break;
@@ -1635,6 +1687,7 @@ static void build_list_page(void)
     mk_video_topbar(s_list_page);
 
     lv_obj_t *title = lv_label_create(s_list_page);
+    s_list_title = title;
     lv_label_set_text(title, "视频列表");
     lv_obj_set_style_text_color(title, lv_color_white(), 0);
     lv_obj_set_pos(title, 56, 8);
@@ -1659,6 +1712,7 @@ static void build_list_page(void)
     lv_obj_set_style_radius(s_list, 0, 0);
     lv_obj_set_scrollbar_mode(s_list, LV_SCROLLBAR_MODE_OFF);
 
+    media_rows_init(&s_rows, s_list, bind_movie, list_row_cb, list_row_cb, C_BTN, C_ACCENT, lv_color_white(), &cjk_font_24);
     set_cjk(s_list_page);
     lv_obj_add_flag(s_list_page, LV_OBJ_FLAG_HIDDEN);
 }
@@ -1797,13 +1851,13 @@ void video_ui_init(void)
         return;
     }
     theme_init();
+    history_decode(&s_history, appcfg_get_str("video_history", ""));
     limit_load();
     video_player_set_stretch(s_stretch);
     video_player_init();
     s_files = video_player_files(&s_file_cnt);
     build_page();
     video_apply_theme();
-    video_bg_load();
     s_timer = lv_timer_create(video_tick, 30, NULL);
     s_ctrl_timer = lv_timer_create(ctrl_timer_cb, 50, NULL);
     /* 视频页初始隐藏，且切走后视频会停止，定时器无需后台运行 */
@@ -1813,6 +1867,17 @@ void video_ui_init(void)
     ESP_LOGI(TAG, "视频界面已创建，共 %d 个视频（上限 %luP，画面=%s，循环=%s）",
              s_file_cnt, (unsigned long)s_limit_h, s_stretch ? "铺满" : "适应",
              s_loop_on ? "开" : "关");
+}
+
+int video_ui_rescan(void)
+{
+    if (!s_inited || s_playing) return -1;
+    s_cur = -1;
+    video_player_scan();
+    s_files = video_player_files(&s_file_cnt);
+    list_sync();
+    lv_obj_scroll_to_y(s_list, 0, LV_ANIM_OFF);
+    return video_player_scan_incomplete() ? -1 : s_file_cnt;
 }
 
 void video_ui_show(void)
@@ -1838,7 +1903,7 @@ void video_ui_show(void)
     update_bt_label();
     update_menu_highlights();
     if (s_file_cnt == 0) {
-        show_msg("TF 卡上没有找到 .avi 视频文件\n\n请放入 MJPEG 编码的 AVI（视频用 MJPEG，音频 PCM/MP3）");
+        show_msg(video_player_scan_incomplete() ? "视频扫描失败，请检查 TF 卡和可用内存" : "TF 卡上没有找到 AVI 或 MP4 视频");
     } else if (s_cur < 0) {
         list_sync();
         lv_obj_clear_flag(s_list_page, LV_OBJ_FLAG_HIDDEN);
@@ -1849,6 +1914,9 @@ void video_ui_show(void)
 
 void video_ui_hide(void)
 {
+    checkpoint();
+    if (s_playing) appcfg_flush();
+    s_cur = -1;
     s_playing = false;
     ctrl_hide();
     if (s_timer) {
@@ -1880,10 +1948,21 @@ void video_ui_hide(void)
     }
     /* 等解码任务停止后释放三块视频帧缓冲，切到音乐等其他应用时不常驻 */
     video_player_release_frame_buffers();
+    video_bg_clear_images();
+    if (s_video_bg_buf) {
+        lv_img_cache_invalidate_src(&s_video_bg_dsc);
+        music_cover_free(s_video_bg_buf);
+        s_video_bg_buf = NULL;
+        s_video_bg_dsc = (lv_img_dsc_t){0};
+    }
+    s_video_bg_loaded = false;
 }
 
 void video_ui_stop_playback(void)
 {
+    checkpoint();
+    if (s_playing) appcfg_flush();
+    s_cur = -1;
     s_playing = false;
     video_player_stop();
     if (s_img) {

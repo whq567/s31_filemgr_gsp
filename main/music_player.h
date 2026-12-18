@@ -18,7 +18,6 @@
 extern "C" {
 #endif
 
-#define MUSIC_MAX_FILES   200
 #define MUSIC_PATH_MAX    320
 
 #define MUSIC_FMT_MP3     0
@@ -36,6 +35,7 @@ esp_err_t music_player_init(void);
 
 /** 重新扫描 /sdcard（递归）中的音频文件，返回数量 */
 int music_player_scan(void);
+bool music_player_scan_incomplete(void);
 
 /** 列出已扫描到的音频文件 */
 int music_player_list(music_file_t *out, int max);

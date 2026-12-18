@@ -19,7 +19,10 @@
 
 #include "lvgl.h"
 #include "home.h"
-#include "pet.h"
+#include "perf_monitor.h"
+#include "sys_diag.h"
+#include "app_router.h"
+#include "sensor_ui.h"
 #include "filemgr.h"
 #include "settings.h"
 #include "music_ui.h"
@@ -70,11 +73,12 @@ static void stat_timer_cb(lv_timer_t *t)
     }
     int64_t up = esp_timer_get_time() / 1000000;
     char buf[80];
-    snprintf(buf, sizeof(buf), "Wi-Fi %s  BT %s  %02d:%02d",
+    snprintf(buf, sizeof(buf), "WiFi%s BT%s %02d:%02d",
              settings_wifi_ready() ? "开" : "关",
              settings_bt_ready() ? "开" : "关",
              (int)((up / 60) % 60), (int)(up % 60));
     lv_label_set_text(s_stat, buf);
+    battery_icon_update();
 }
 
 static void about_close_cb(lv_event_t *e)
@@ -104,30 +108,40 @@ void home_show_about(void)
     int64_t up = esp_timer_get_time() / 1000000;
     char buf[512];
     snprintf(buf, sizeof(buf),
-             "S31 文件管理器 / 桌面\n\n"
+             "S31 文件管理器 / 桌面\n"
              "芯片: ESP32-S31\n"
              "ESP-IDF: v6.1.1\n"
              "内部 RAM 剩余: %u KB\n"
              "PSRAM 剩余: %.1f MB\n"
-             "开机时间: %02d:%02d:%02d\n\n"
-             "文件管理: 浏览 / 新建 / 重命名 / 移动 / 删除\n"
-             "预览: 文本分页、BMP/PNG、JPEG（含缩放）\n"
-             "设置: 亮度、Wi-Fi、蓝牙、存储重扫",
+             "开机时间: %02d:%02d:%02d\n"
+             "复位原因: %s\n"
+             "启动模式: %s\n"
+             "诊断日志: %s",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / (1024.0 * 1024.0),
-             (int)(up / 3600), (int)((up / 60) % 60), (int)(up % 60));
+             (int)(up / 3600), (int)((up / 60) % 60), (int)(up % 60),
+             diag_reset(), diag_safe() ? "安全模式" : "正常", diag_status());
 
     lv_obj_t *l = lv_label_create(m);
     lv_label_set_text(l, buf);
     lv_obj_set_style_text_color(l, C_TEXT, 0);
     lv_obj_set_width(l, 420);
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(l, 333);
     lv_obj_align(l, LV_ALIGN_TOP_LEFT, 4, 40);
 
     lv_obj_t *close = lv_btn_create(m);
     lv_obj_set_size(close, 120, 50);
     lv_obj_set_style_bg_color(close, lv_color_hex(0x21262d), 0);
-    lv_obj_align(close, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_align(close, LV_ALIGN_BOTTOM_RIGHT, -34, 0);
+    lv_obj_t *perf = lv_btn_create(m);
+    lv_obj_set_size(perf, 190, 50);
+    lv_obj_align(perf, LV_ALIGN_BOTTOM_LEFT, 34, 0);
+    lv_obj_set_style_bg_color(perf, lv_color_hex(0x17685B), 0);
+    lv_obj_add_event_cb(perf, perf_show, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *pl = lv_label_create(perf);
+    lv_label_set_text(pl, "性能监视器");
+    lv_obj_center(pl);
     lv_obj_t *cl = lv_label_create(close);
     lv_label_set_text(cl, "关闭");
     lv_obj_center(cl);
@@ -141,33 +155,31 @@ static void tile_action_cb(lv_event_t *e)
     theme_home_action_t action = (theme_home_action_t)(intptr_t)lv_event_get_user_data(e);
     switch (action) {
     case THEME_HOME_ACTION_FILEMGR:
-        home_hide();
-        filemgr_show();
+        app_open(APP_FILES);
         break;
     case THEME_HOME_ACTION_MUSIC:
-        home_hide();
-        music_ui_show();
+        app_open(APP_MUSIC);
         break;
     case THEME_HOME_ACTION_VIDEO:
-        home_hide();
-        video_ui_show();
+        app_open(APP_VIDEO);
         break;
     case THEME_HOME_ACTION_SETTINGS:
-        settings_open_system();
+        app_open(APP_SETTINGS);
         break;
     case THEME_HOME_ACTION_WIFI:
-        settings_open_wifi();
+        app_open(APP_WIFI);
         break;
     case THEME_HOME_ACTION_BLUETOOTH:
-        settings_open_bt();
+        app_open(APP_BT);
         break;
     case THEME_HOME_ACTION_RESCAN:
-        home_hide();
-        filemgr_show();
+        if (!app_open(APP_FILES)) break;
         filemgr_rescan();
+        music_ui_rescan();
+        video_ui_rescan();
         break;
     case THEME_HOME_ACTION_ABOUT:
-        home_show_about();
+        app_open(APP_ABOUT);
         break;
     default:
         break;
@@ -377,7 +389,7 @@ static void build_page_dots(void)
 static void open_pet_cb(lv_event_t *event)
 {
     (void)event;
-    pet_open();
+    if (!app_open(APP_PET)) ESP_LOGW(TAG, "桌宠启动失败");
 }
 
 void home_init(void)
@@ -414,13 +426,13 @@ void home_init(void)
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t *title = lv_label_create(bar);
-    lv_label_set_text(title, "S31 桌面");
+    lv_label_set_text(title, "S31");
     lv_obj_set_style_text_color(title, C_ACCENT, 0);
     lv_obj_align(title, LV_ALIGN_LEFT_MID, 10, 0);
 
     lv_obj_t *pet = lv_btn_create(bar);
-    lv_obj_set_size(pet, 84, 34);
-    lv_obj_align(pet, LV_ALIGN_LEFT_MID, 114, 0);
+    lv_obj_set_size(pet, 72, 34);
+    lv_obj_align(pet, LV_ALIGN_LEFT_MID, 56, 0);
     lv_obj_set_style_bg_color(pet, lv_color_hex(0x463454), 0);
     lv_obj_t *pet_label = lv_label_create(pet);
     lv_label_set_text(pet_label, "桌宠");
@@ -430,7 +442,8 @@ void home_init(void)
     s_stat = lv_label_create(bar);
     lv_label_set_text(s_stat, "");
     lv_obj_set_style_text_color(s_stat, C_MUTED, 0);
-    lv_obj_align(s_stat, LV_ALIGN_RIGHT_MID, -8, 0);
+    lv_obj_align(s_stat, LV_ALIGN_LEFT_MID, 138, 0);
+    battery_icon_create(bar);
 
     /* 全屏 Tileview：应用页面左右滑动切换；磁贴坐标为屏幕坐标。 */
     s_tv = lv_tileview_create(s_home);
@@ -454,7 +467,6 @@ void home_init(void)
 
     /* 初始显示桌面，文件管理器隐藏 */
     filemgr_hide();
-    pet_init();
     ESP_LOGI(TAG, "桌面已创建: %d 页, %d 磁贴", s_page_count, home ? home->tile_count : 0);
 }
 
@@ -465,7 +477,6 @@ void home_show(void)
         lv_obj_move_foreground(s_home);
         stat_timer_cb(NULL);   /* 回到桌面立即刷新一次状态栏 */
     }
-    filemgr_hide();
 }
 
 void home_hide(void)

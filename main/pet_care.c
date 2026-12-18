@@ -171,11 +171,16 @@ static uint8_t fall(uint8_t value, unsigned step)
     return value < step ? 0 : value - step;
 }
 
+bool pet_progress_valid(const pet_progress_t *saved)
+{
+    return saved && saved->satiety <= 100 && saved->energy <= 100 &&
+           saved->mood <= 100 && saved->bond <= 100;
+}
+
 void pet_care_init(pet_care_t *care, const pet_progress_t *saved, uint64_t now)
 {
     *care = (pet_care_t){.progress = {65,70,75,0}, .decay_at = now};
-    if (saved && saved->satiety <= 100 && saved->energy <= 100 &&
-        saved->mood <= 100 && saved->bond <= 100)
+    if (pet_progress_valid(saved))
         care->progress = *saved;
 }
 

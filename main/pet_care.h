@@ -40,6 +40,7 @@ typedef struct {
 
 void pet_profile_defaults(pet_profile_t *profile);
 bool pet_profile_parse(pet_profile_t *profile, const char *json);
+bool pet_progress_valid(const pet_progress_t *saved);
 void pet_care_init(pet_care_t *care, const pet_progress_t *saved, uint64_t now);
 bool pet_care_tick(pet_care_t *care, const pet_profile_t *profile, uint64_t now);
 bool pet_care_interact(pet_care_t *care, const pet_profile_t *profile, pet_action_t action,

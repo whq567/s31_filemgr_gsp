@@ -9,12 +9,10 @@
 #include <ctype.h>
 #include <dirent.h>
 
-#include "esp_log.h"
+#include "app_resource.h"
 #include "esp_heap_caps.h"
 
 #include "music_meta.h"
-
-static const char *TAG = "music_meta";
 
 static void *ps_malloc(size_t n)
 {
@@ -27,29 +25,7 @@ static void *ps_malloc(size_t n)
 
 static uint8_t *read_whole_file(const char *path, size_t max_len, size_t *out_len)
 {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        return NULL;
-    }
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (sz <= 0 || (size_t)sz > max_len) {
-        fclose(fp);
-        return NULL;
-    }
-    uint8_t *buf = ps_malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t n = fread(buf, 1, (size_t)sz, fp);
-    fclose(fp);
-    buf[n] = 0;
-    if (out_len) {
-        *out_len = n;
-    }
-    return buf;
+    return resource_read(path, max_len, false, out_len);
 }
 
 /* ---------------- 路径工具 ---------------- */
@@ -82,7 +58,7 @@ static void split_path(const char *path, char *dir, size_t dirlen, char *base, s
 
 static bool file_exists(const char *path)
 {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (fp) {
         fclose(fp);
         return true;
@@ -354,7 +330,7 @@ void music_meta_load(const char *audio_path, music_meta_t *out)
     }
 
     /* 只读 ID3 标签块（不能整文件读，MP3 通常 3~5MB） */
-    FILE *fp = fopen(audio_path, "rb");
+    FILE *fp = resource_open(audio_path);
     if (fp) {
         uint8_t hdr[10];
         if (fread(hdr, 1, 10, fp) == 10 && memcmp(hdr, "ID3", 3) == 0) {
@@ -404,7 +380,7 @@ static uint32_t parse_time_tag(const char *p, const char **end)
         return 0;
     }
     const char *q = p + 1;
-    uint32_t mm = 0, ss = 0, frac = 0;
+    uint32_t mm = 0, ss = 0;
     int digits = 0;
     while (*q >= '0' && *q <= '9' && digits < 3) {
         mm = mm * 10 + (uint32_t)(*q - '0');

@@ -4,8 +4,8 @@
 #include "pet_gif.h"
 #include "theme_ui.h"
 #include "nvs.h"
-#include "home.h"
-#include "filemgr.h"
+#include "app_router.h"
+#include "app_resource.h"
 #include "music_bt.h"
 #include "music_ui.h"
 #include "video_ui.h"
@@ -228,11 +228,19 @@ static void consume(recognizer_t *r, const int16_t *pcm, size_t count, unsigned 
     }
 }
 
-// The network task owns the shared PCM buffer until it clears turn_busy.
+// A submitted turn owns the recording even if the user leaves the pet page.
 // Only the voice task may start a turn, and only the UI thread may update labels.
 static atomic_bool turn_busy;
 static pet_turn_t turn;
 enum { ONLINE_REPLY = -2 };
+
+static void finish_turn(void)
+{
+    free((void *)turn.pcm);
+    turn.pcm = NULL;
+    turn.frames = 0;
+    atomic_store(&turn_busy, false);
+}
 
 static void gateway_task(void *unused)
 {
@@ -246,12 +254,13 @@ static void gateway_task(void *unused)
             ESP_LOGI(TAG, "Gateway turn %s", error ? "failed" : "complete");
         }
     }
-    atomic_store(&turn_busy, false);
+    finish_turn();
     vTaskDelete(NULL);
 }
 
-static void voice_session(unsigned session, int16_t *recording)
+static void voice_session(unsigned session)
 {
+    int16_t *recording = NULL;
     recognizer_t r = {0};
     int32_t *raw = NULL;
     int16_t *mono = NULL;
@@ -269,7 +278,10 @@ static void voice_session(unsigned session, int16_t *recording)
     for (;;) {
         unsigned generation = atomic_load(&scope);
         if (generation != session) {
-            if (gateway) atomic_store(&turn_busy, false);
+            if (gateway) {
+                free(recording);
+                atomic_store(&turn_busy, false);
+            }
             if (last) i2s_channel_disable(s_rx);
             break;
         }
@@ -296,6 +308,12 @@ static void voice_session(unsigned session, int16_t *recording)
             if (error || atomic_load(&scope) != generation) {
                 if (error) send_message(generation, error, -1);
                 atomic_store(&turn_busy, false);
+                continue;
+            }
+            recording = heap_caps_malloc(CAPTURE_FRAMES * sizeof(*recording), MALLOC_CAP_SPIRAM);
+            if (!recording) {
+                atomic_store(&turn_busy, false);
+                send_message(generation, "录音内存不足，请稍后再试", -1);
                 continue;
             }
             gateway = true;
@@ -327,14 +345,15 @@ static void voice_session(unsigned session, int16_t *recording)
             if (recorded < CAPTURE_FRAMES) continue;
             gateway = false;
             turn.pcm = recording;
+            recording = NULL;
             turn.frames = recorded;
             if (atomic_load(&scope) == generation) {
                 send_message(generation, "正在等待电脑回复", -1);
                 if (xTaskCreate(gateway_task, "pet_gateway", 8192, NULL, 3, NULL) != pdPASS) {
-                    atomic_store(&turn_busy, false);
+                    finish_turn();
                     send_message(generation, "内存不足，请稍后再试", -1);
                 }
-            } else atomic_store(&turn_busy, false);
+            } else finish_turn();
             r.afe->reset_buffer(r.afe_data);
             r.afe->enable_wakenet(r.afe_data);
             continue;
@@ -384,16 +403,12 @@ static void voice_task(void *unused)
 {
     (void)unused;
     atomic_store(&tts_ready, pet_tts_probe());
-    // A pending network request may still use this buffer after the UI closes.
-    int16_t *recording = NULL;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         unsigned session = atomic_load(&scope);
         if (!session) continue;
         atomic_store(&worker_failed, false);
-        if (!recording) recording = heap_caps_malloc(CAPTURE_FRAMES * sizeof(*recording), MALLOC_CAP_SPIRAM);
-        if (recording) voice_session(session, recording);
-        else atomic_store(&worker_failed, true);
+        voice_session(session);
     }
 }
 
@@ -402,46 +417,56 @@ static uint64_t uptime_seconds(void)
     return esp_timer_get_time() / 1000000;
 }
 
+static bool read_progress(const char *space, pet_progress_t *out)
+{
+    nvs_handle_t handle;
+    if (nvs_open(space, NVS_READONLY, &handle) != ESP_OK) return false;
+    size_t size = sizeof(*out);
+    esp_err_t err = nvs_get_blob(handle, profile.id, out, &size);
+    nvs_close(handle);
+    return err == ESP_OK && size == sizeof(*out) && pet_progress_valid(out);
+}
+
+static esp_err_t write_progress(const char *space, const pet_progress_t *progress)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(space, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, profile.id, progress, sizeof(*progress));
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    return err;
+}
+
 static void load_profile(void)
 {
     if (profile_loaded) return;
     profile_loaded = true;
     pet_profile_defaults(&profile);
-    FILE *file = fopen(profile_path, "rb");
-    if (file) {
-        enum { CONFIG_MAX = 8192 };
-        char *json = heap_caps_malloc(CONFIG_MAX + 1, MALLOC_CAP_SPIRAM);
-        if (json) {
-            size_t size = fread(json, 1, CONFIG_MAX + 1, file);
-            if (size <= CONFIG_MAX && !ferror(file) && !memchr(json, 0, size)) {
-                json[size] = 0;
-                if (!pet_profile_parse(&profile, json)) ESP_LOGW(TAG, "Invalid pet profile");
-            }
-            free(json);
-        }
-        fclose(file);
-    }
+    char *json = (char *)resource_read(profile_path, 8192, true, NULL);
+    if (json && !pet_profile_parse(&profile, json)) ESP_LOGW(TAG, "Invalid pet profile");
+    free(json);
 
     pet_progress_t saved;
-    bool valid = false;
-    nvs_handle_t nvs;
-    if (nvs_open("pet_care_v1", NVS_READONLY, &nvs) == ESP_OK) {
-        size_t size = sizeof(saved);
-        valid = nvs_get_blob(nvs, profile.id, &saved, &size) == ESP_OK && size == sizeof(saved);
-        nvs_close(nvs);
+    bool valid = read_progress("pet_care_v1", &saved);
+    if (!valid && read_progress("pet_care_bak", &saved)) {
+        ESP_LOGW(TAG, "Restored previous pet progress");
+        valid = true;
     }
     pet_care_init(&care, valid ? &saved : NULL, uptime_seconds());
 }
 
 static void save_care(void)
 {
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open("pet_care_v1", NVS_READWRITE, &nvs);
-    if (err == ESP_OK) {
-        err = nvs_set_blob(nvs, profile.id, &care.progress, sizeof(care.progress));
-        if (err == ESP_OK) err = nvs_commit(nvs);
-        nvs_close(nvs);
+    pet_progress_t previous;
+    if (!pet_progress_valid(&care.progress)) return;
+    if (read_progress("pet_care_v1", &previous)) {
+        if (!memcmp(&previous, &care.progress, sizeof(previous))) return;
+        if (write_progress("pet_care_bak", &previous) != ESP_OK)
+            ESP_LOGW(TAG, "Pet backup unavailable");
     }
+    esp_err_t err = write_progress("pet_care_v1", &care.progress);
     if (err != ESP_OK) ESP_LOGW(TAG, "Care save: %s", esp_err_to_name(err));
 }
 
@@ -516,31 +541,24 @@ static bool start_gif(uint8_t *bytes, size_t length)
 
 static bool load_portrait(const char *name)
 {
-    if (!*name) return false;
-    char path[75];
-    snprintf(path, sizeof(path), "/sdcard/pet/%s", name);
-    FILE *file = fopen(path, "rb");
-    if (!file) return false;
-    fseek(file, 0, SEEK_END);
-    long length = ftell(file);
-    rewind(file);
+    if (!name || strlen(name) < 5 || strchr(name, '/')) return false;
+    char path[80];
+    int n = snprintf(path, sizeof(path), "tf:/pet/%s", name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    size_t length = 0;
+    uint8_t *bytes = resource_read(path, PET_ART_MAX_BYTES, false, &length);
     bool success = false;
-    if (length > 24 && length <= PET_ART_MAX_BYTES) {
-        uint8_t *bytes = heap_caps_malloc(length, MALLOC_CAP_SPIRAM);
-        if (bytes && fread(bytes, 1, length, file) == (size_t)length) {
-            const size_t suffix = strlen(name) - 4;
-            if (!strcmp(name + suffix, ".gif")) {
-                success = start_gif(bytes, length);
-                if (success) bytes = NULL;
-            } else if (!bytes[16] && !bytes[17] && !bytes[18] && bytes[19] <= PET_ART_WIDTH &&
-                       !bytes[20] && !bytes[21] && !bytes[22] && bytes[23] <= PET_ART_HEIGHT) {
-                const theme_png_t png = {.png = bytes, .len = length};
-                success = theme_decode_button_png(&png, &portrait);
-            }
+    if (length > 24) {
+        if (!strcmp(name + strlen(name) - 4, ".gif")) {
+            success = start_gif(bytes, length);
+            if (success) bytes = NULL; // GIF decoder retains its input until clear_portrait.
+        } else if (!bytes[16] && !bytes[17] && !bytes[18] && bytes[19] <= PET_ART_WIDTH &&
+                   !bytes[20] && !bytes[21] && !bytes[22] && bytes[23] <= PET_ART_HEIGHT) {
+            const theme_png_t png = {.png = bytes, .len = length};
+            success = theme_decode_button_png(&png, &portrait);
         }
-        free(bytes);
     }
-    fclose(file);
+    free(bytes);
     return success;
 }
 
@@ -654,8 +672,11 @@ static void care_click(lv_event_t *e)
     if (generation) handle_care((pet_action_t)(intptr_t)lv_event_get_user_data(e), generation);
 }
 
-static void leave_pet(void)
+static lv_timer_t *pet_timer;
+
+void pet_hide(void)
 {
+    if (pet_timer) lv_timer_pause(pet_timer);
     atomic_store(&scope, 0);
     atomic_store(&request, REQUEST_NONE);
     pet_reply_context(0);
@@ -667,8 +688,7 @@ static void leave_pet(void)
 static void pet_close(lv_event_t *e)
 {
     (void)e;
-    leave_pet();
-    home_show();
+    app_open(APP_HOME);
 }
 
 static void listen_click(lv_event_t *e)
@@ -695,7 +715,7 @@ static void gateway_click(lv_event_t *e)
 static void bluetooth_click(lv_event_t *e)
 {
     (void)e;
-    settings_open_bt_audio();
+    app_open(APP_BT_AUDIO);
 }
 
 static void set_fullscreen(bool fullscreen)
@@ -789,11 +809,10 @@ static void ui_update(lv_timer_t *timer)
         } else if (message.action < 0) set_status(message.text);
         else if (message.action < PET_ACTION_COUNT) handle_care((pet_action_t)message.action, generation);
         else if (message.action < COMMAND_COUNT) {
-            leave_pet();
             switch (message.action) {
-            case OPEN_VIDEO: video_ui_show(); break;
-            case OPEN_MUSIC: music_ui_show(); break;
-            case OPEN_FILES: filemgr_show(); break;
+            case OPEN_VIDEO: app_open(APP_VIDEO); break;
+            case OPEN_MUSIC: app_open(APP_MUSIC); break;
+            case OPEN_FILES: app_open(APP_FILES); break;
             }
             return;
         }
@@ -804,7 +823,7 @@ static void ui_update(lv_timer_t *timer)
     if (strcmp(line, lv_label_get_text(radios))) lv_label_set_text(radios, line);
 }
 
-void pet_init(void)
+static void pet_init(void)
 {
     if (messages) return;
     messages = xQueueCreate(5, sizeof(pet_message_t));
@@ -875,18 +894,22 @@ static void create_pet_ui(void)
     button(dock_tools, 152, 0, 140, 42, "联网对话", gateway_click, NULL);
     button(dock_tools, 296, 0, 140, 42, "蓝牙输出", bluetooth_click, NULL);
     paint_stats();
-    lv_timer_create(ui_update, 100, NULL);
+    pet_timer = lv_timer_create(ui_update, 100, NULL);
+}
+
+bool pet_prepare(void)
+{
+    pet_init();
+    return messages && speech;
 }
 
 void pet_open(void)
 {
-    pet_init();
-    if (!messages) return;
     load_profile();
     music_ui_stop_playback();
     video_ui_stop_playback();
     if (!page) create_pet_ui();
-    home_hide();
+    if (pet_timer) lv_timer_resume(pet_timer);
     lv_obj_clear_flag(page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(page);
     atomic_store(&request, REQUEST_NONE);

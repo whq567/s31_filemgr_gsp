@@ -20,17 +20,14 @@
 #define MAX_FRAMES (OUT_RATE * 12)
 #define GATEWAY_CONFIG "/sdcard/config/pet_gateway.txt"
 
-#define PROMPT(name) \
-    extern const uint8_t name##_start[] asm("_binary_" #name "_pcm_start"); \
-    extern const uint8_t name##_end[] asm("_binary_" #name "_pcm_end")
-PROMPT(feed);
-PROMPT(rest);
-PROMPT(pat);
-static const struct { const uint8_t *data, *end; const char *caption; } prompts[] = {
-    {feed_start, feed_end, "谢谢投喂，我吃饱啦。"},
-    {rest_start, rest_end, "我要休息一会儿。"},
-    {pat_start, pat_end, "被摸摸头，好开心呀。"},
+#include "app_resource.h"
+#include "sys_diag.h"
+static const char *const prompts[] = {
+    "谢谢投喂，我吃饱啦。",
+    "我要休息一会儿。",
+    "被摸摸头，好开心呀。",
 };
+
 
 static portMUX_TYPE audio_lock = portMUX_INITIALIZER_UNLOCKED;
 static unsigned audio_context;
@@ -66,6 +63,16 @@ void pet_reply_discard(unsigned generation)
     }
     portEXIT_CRITICAL(&audio_lock);
     free(old);
+}
+
+void pet_reply_reap(void)
+{
+    // Never run the allocator in the A2DP callback.
+    portENTER_CRITICAL(&audio_lock);
+    uint8_t *done = available ? NULL : owned_audio;
+    if (done) { owned_audio = NULL; read_pos = NULL; }
+    portEXIT_CRITICAL(&audio_lock);
+    free(done);
 }
 
 bool pet_reply_playing(void)
@@ -213,9 +220,11 @@ bool pet_reply_say(const char *text, int fallback, unsigned generation)
 {
     if (!music_bt_connected()) return false;
     if (fallback >= 0 && fallback < sizeof(prompts) / sizeof(prompts[0]) &&
-        !strcmp(text, prompts[fallback].caption)) {
-        const uint8_t *data = prompts[fallback].data;
-        return publish(data, prompts[fallback].end - data, NULL, generation);
+        !strcmp(text, prompts[fallback])) {
+        size_t bytes = 0;
+        uint8_t *data = resource_prompt(fallback, &bytes);
+        if (data) return publish(data, bytes, data, generation);
+        diag_event(DIAG_PROMPT_FALLBACK, fallback);
     }
     size_t frames = 0;
     int16_t *pcm = synthesize(text, &frames);
@@ -228,7 +237,7 @@ bool pet_reply_say(const char *text, int fallback, unsigned generation)
 
 static bool gateway_config(char *url, char *token)
 {
-    FILE *file = fopen(GATEWAY_CONFIG, "r");
+    FILE *file = resource_open(GATEWAY_CONFIG);
     if (!file) return false;
     bool valid = true;
     char line[192];
