@@ -378,29 +378,63 @@ static atomic_uint s_wifi_retry_at, s_wifi_attempt;
 #include "rf_policy.h"
 
 // Owned by radio_worker. Driver TX limits are in quarter dBm.
-static int8_t s_rf_restore;
-static bool s_rf_strong;
+static rf_policy_t s_rf_policy;
+static int8_t s_rf_original;
+static int8_t s_rf_applied;
+static bool s_rf_active;
+
 static void wifi_rf_update(int rssi)
 {
-    bool reduce = rf_reduce(rssi, s_rf_restore != 0, &s_rf_strong);
-    if (reduce == (s_rf_restore != 0)) return;
+    unsigned old_level = s_rf_policy.level;
+    rf_policy_t next = s_rf_policy;
+    unsigned level = rf_policy_step(&next, rssi);
+    if (level == old_level) {
+        s_rf_policy = next;
+        return;
+    }
+
     int8_t before, after;
     if (esp_wifi_get_max_tx_power(&before) != ESP_OK) return;
-    const int8_t low = 14 * 4;
-    if (reduce && before <= low) return;
+
+    bool was_active = s_rf_active;
+    int original = was_active ? s_rf_original : before;
     // Respect an external change to the driver's power limit.
-    if (!reduce && before != low) {
-        s_rf_restore = 0;
+    if (was_active && before != s_rf_applied) {
+        s_rf_policy.level = RF_POLICY_FULL;
+        s_rf_policy.previous_strong = false;
+        s_rf_active = false;
+        s_rf_original = 0;
+        s_rf_applied = 0;
         return;
     }
-    esp_err_t err = esp_wifi_set_max_tx_power(reduce ? low : s_rf_restore);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG,"RF power change failed: %s",esp_err_to_name(err));
-        return;
+
+    int8_t target = (int8_t)rf_policy_cap(level, original);
+    int8_t applied = before;
+    if (target != before) {
+        esp_err_t err = esp_wifi_set_max_tx_power(target);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG,"RF power change failed: %s",esp_err_to_name(err));
+            return;
+        }
+        if (esp_wifi_get_max_tx_power(&after) == ESP_OK) {
+            ESP_LOGI(TAG,"RF power RSSI=%d cap %d -> %d quarter-dBm",rssi,before,after);
+            applied = after;
+        } else {
+            applied = target;
+        }
     }
-    s_rf_restore = reduce ? before : 0;
-    if (esp_wifi_get_max_tx_power(&after) == ESP_OK)
-        ESP_LOGI(TAG,"RF power RSSI=%d cap %d -> %d quarter-dBm",rssi,before,after);
+
+    if (!was_active) {
+        s_rf_original = before;
+        s_rf_active = true;
+    }
+    s_rf_applied = applied;
+    s_rf_policy = next;
+    if (level == RF_POLICY_FULL) {
+        s_rf_active = false;
+        s_rf_original = 0;
+        s_rf_applied = 0;
+    }
 }
 
 static uint32_t wifi_ms(void) { return (uint32_t)(esp_timer_get_time()/1000); }
