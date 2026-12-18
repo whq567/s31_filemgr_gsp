@@ -62,7 +62,8 @@ static bool write_all(esp_http_client_handle_t c,const void *buf,size_t n)
 {
     const char *p=buf;
     while (n) {
-        int sent=esp_http_client_write(c,p,n>4096?4096:n);
+        // The AES driver may need DMA bounce buffers for both input and output.
+        int sent=esp_http_client_write(c,p,n>1024?1024:n);
         if (sent<=0) return false;
         n-=sent;
         p+=sent;
@@ -108,10 +109,17 @@ static const char *post(const endpoint_t *e, const pet_turn_t *audio, const char
         else if (flags) error="证书校验失败，请检查日期和时间";
         goto out;
     }
-    if (audio) {
-        if (!write_all(c,head,strlen(head)) || !write_all(c,wav,44) ||
-            !write_all(c,audio->pcm,bytes) || !write_all(c,tail,strlen(tail))) goto out;
-    } else if (!write_all(c,json,size)) goto out;
+    ESP_LOGI("pet_cloud","%s DMA free=%u largest=%u",audio?"asr":"chat",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA));
+    bool uploaded=audio ? write_all(c,head,strlen(head)) && write_all(c,wav,44) &&
+                          write_all(c,audio->pcm,bytes) && write_all(c,tail,strlen(tail))
+                        : write_all(c,json,size);
+    if (!uploaded) {
+        error=audio?"录音上传中断，请重试":"提问上传中断，请重试";
+        goto out;
+    }
+    error=audio?"等待转写响应失败":"等待对话响应失败";
     if (esp_http_client_fetch_headers(c)<0) goto out;
     int status=esp_http_client_get_status_code(c);
     ESP_LOGI("pet_cloud","%s HTTP %d",audio?"asr":"chat",status);

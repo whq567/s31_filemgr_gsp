@@ -1,5 +1,6 @@
 #include "pet.h"
 #include "pet_reply.h"
+#include "pet_spoken.h"
 #include "music_bt.h"
 #include "settings.h"
 #include <stdio.h>
@@ -162,7 +163,9 @@ bool pet_tts_probe(void)
 
 static int16_t *synthesize(const char *text, size_t *frames_out)
 {
-    if (!tts_open() || !esp_tts_parse_chinese(tts, text)) return NULL;
+    char spoken[PET_REPLY_TEXT];
+    if (!pet_spoken(spoken,sizeof spoken,text) || !tts_open() ||
+        !esp_tts_parse_chinese(tts, spoken)) return NULL;
 
     int16_t *pcm = NULL;
     size_t capacity = 0, frames = 0;

@@ -38,6 +38,7 @@ static int esp_http_client_set_header(int c,const char *key,const char *value) {
 }
 static int esp_http_client_open(int c,int size) { pos=0; expected=size; return tls_error; }
 static int esp_http_client_write(int c,const char *p,int n) {
+    assert(n<=1024);
     if(n>7)n=7;
     assert(pos+n<sizeof bytes);
     memcpy(bytes+pos,p,n); pos+=n; bytes[pos]=0;
@@ -66,9 +67,16 @@ FILE *resource_open(const char *path) {
     return f;
 }
 #include "pet_cloud.c"
+#include "pet_spoken.h"
 int main(void) {
-    int16_t sample[]={7,9};
-    pet_turn_t t={.frames=2,.pcm=sample};
+    char speech[96];
+    pet_spoken(speech,sizeof speech,"小栀，你好？🌸 12℃！OK");
+    assert(!strcmp(speech,"小栀你好一二"));
+    assert(!pet_spoken(speech,sizeof speech,"？！...🙂"));
+    assert(!pet_spoken(speech,sizeof speech,"\xe4\x80"));
+    assert(pet_spoken(speech,5,"你好")==3 && !strcmp(speech,"你"));
+    int16_t sample[1026]={7,9};
+    pet_turn_t t={.frames=1026,.pcm=sample};
     char out[PET_REPLY_TEXT]={0};
     assert(!pet_cloud_reply(&t,"小栀",out) && !strcmp(out,"早安"));
     cut=1;

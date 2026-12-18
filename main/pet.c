@@ -18,6 +18,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
@@ -242,9 +243,8 @@ static void finish_turn(void)
     atomic_store(&turn_busy, false);
 }
 
-static void gateway_task(void *unused)
+static void run_turn(void)
 {
-    (void)unused;
     const unsigned generation = turn.generation;
     if (atomic_load(&scope) == generation) {
         char reply[PET_REPLY_TEXT];
@@ -256,7 +256,27 @@ static void gateway_task(void *unused)
         }
     }
     finish_turn();
-    vTaskDelete(NULL);
+}
+
+static void gateway_task(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        run_turn();
+    }
+}
+
+// Single producer (voice task), one submitted recording protected by turn_busy.
+// Keep the stack out of the DMA heap and reuse it across turns.
+static bool submit_turn(void)
+{
+    static TaskHandle_t worker;
+    if (!worker && xTaskCreateWithCaps(gateway_task, "pet_gateway", 16384, NULL,
+                                       3, &worker, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+        return false;
+    xTaskNotifyGive(worker);
+    return true;
 }
 
 static void voice_session(unsigned session)
@@ -350,7 +370,7 @@ static void voice_session(unsigned session)
             turn.frames = recorded;
             if (atomic_load(&scope) == generation) {
                 send_message(generation, turn.cloud ? "正在等待云端回复" : "正在等待电脑回复", -1);
-                if (xTaskCreate(gateway_task, "pet_gateway", turn.cloud ? 16384 : 8192, NULL, 3, NULL) != pdPASS) {
+                if (!submit_turn()) {
                     finish_turn();
                     send_message(generation, "内存不足，请稍后再试", -1);
                 }
