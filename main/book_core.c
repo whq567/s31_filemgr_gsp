@@ -1,6 +1,12 @@
 /*
  * 图书解析核心：EPUB2/3 (ZIP stored/deflate)、XHTML 正文、UTF-8 TXT、
- * 书架扫描和阅读进度存储。所有大块缓冲使用 PSRAM，解析过程中不落盘。
+ * 书架扫描、阅读进度和大章节按需读取。
+ *
+ * 大目录/大章节处理：
+ *   - ZIP 目录逐条流式读入紧凑元数据，条目名共享分块字符串池，不固定每项 320 字节；
+ *   - OPF 使用 manifest id -> ZIP 索引哈希表，spine 只保存紧凑 ZIP 索引；
+ *   - 章节正文按需解压，章标题优先来自 nav/NCX，其次按需提取当前章标题；
+ *   - 所有大缓冲均从 PSRAM 分配，解析过程不落盘。
  */
 #include "book_core.h"
 
@@ -23,25 +29,73 @@
 #include "miniz.h"
 #endif
 
-#define BK_ZIP_MAX_ENTRIES      512
-#define BK_ZIP_MAX_CENTRAL      (2u * 1024u * 1024u)
+#define BK_ZIP_MAX_ENTRIES      32768u
+#define BK_ZIP_MAX_CENTRAL      (32u * 1024u * 1024u)
 #define BK_ZIP_EOCD_MAX         (22u + 65535u)
-#define BK_ID_MAX               64
+#define BK_MANIFEST_MAX         32768u
+#define BK_ID_MAX               256u
+#define BK_PATH_MAX             4096u
+#define BK_LABEL_MAX            512u
+#define BK_LABEL_PREFIX_MAX     (32u * 1024u)
+#define BK_LABEL_COMP_PREFIX    (64u * 1024u)
+#define BK_POOL_CHUNK           (64u * 1024u)
+#define BK_POOL_MAX_CHUNKS      128u
 #define BK_SCAN_MAX_DEPTH       4
 #define BK_PROGRESS_FILE_MAX    (64u * 1024u)
+#define BK_BAD_U32              0xFFFFFFFFu
 
 #define BK_EOCD_SIG             0x06054b50u
 #define BK_CENTRAL_SIG          0x02014b50u
 #define BK_LOCAL_SIG            0x04034b50u
 
 typedef struct {
-    char name[BOOK_PATH_MAX];
     uint32_t local_off;
     uint32_t comp_size;
     uint32_t uncomp_size;
     uint32_t crc;
-    uint16_t method;
+    uint32_t name_off;
+    uint16_t name_len;
+    uint8_t method;
+    uint8_t reserved;
 } bk_zip_entry_t;
+
+typedef struct {
+    uint32_t zip_index;
+    uint32_t label_off;
+    uint16_t label_len;
+    uint16_t reserved;
+} bk_chapter_t;
+
+typedef struct {
+    char **chunks;
+    uint32_t nchunks;
+    uint32_t used;
+} bk_pool_t;
+
+typedef struct {
+    uint32_t id_off;
+    int32_t zip_index;
+    uint16_t id_len;
+    uint8_t text_ok;
+    uint8_t is_nav;
+    uint8_t is_ncx;
+    uint8_t pad;
+} bk_manifest_rec_t;
+
+typedef struct {
+    bk_manifest_rec_t *recs;
+    uint32_t count;
+    uint32_t cap;
+    int32_t *table;
+    uint32_t table_size;
+    bk_pool_t ids;
+} bk_manifest_map_t;
+
+typedef struct {
+    bool valid;
+    bool is_nav;
+    uint32_t zip_index;
+} bk_toc_info_t;
 
 struct book {
     FILE *fp;
@@ -49,10 +103,20 @@ struct book {
     uint32_t file_size;
     char path[BOOK_PATH_MAX];
     bk_zip_entry_t *entries;
-    int entry_count;
-    char (*chapters)[BOOK_PATH_MAX];
-    int chapter_count;
+    uint32_t entry_count;
+    uint32_t *zip_hash;
+    uint32_t zip_hash_size;
+    bk_chapter_t *chapters;
+    uint32_t chapter_count;
+    bk_pool_t pool;
 };
+
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+    bool overflow;
+} bk_text_t;
 
 static void *bk_alloc(size_t n)
 {
@@ -149,6 +213,36 @@ static uint32_t bk_get32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool bk_read_at(FILE *fp, uint64_t off, void *buf, size_t n)
+{
+    if (!fp || off > (uint64_t)LONG_MAX) {
+        return false;
+    }
+    if (fseek(fp, (long)off, SEEK_SET) != 0) {
+        return false;
+    }
+    return !n || fread(buf, 1, n, fp) == n;
+}
+
+static book_err_t bk_file_size(FILE *fp, uint64_t *size)
+{
+    if (!fp || !size) {
+        return BOOK_ERR_ARG;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        return BOOK_ERR_IO;
+    }
+    long n = ftell(fp);
+    if (n < 0) {
+        return BOOK_ERR_IO;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0) {
+        return BOOK_ERR_IO;
+    }
+    *size = (uint64_t)n;
+    return BOOK_OK;
 }
 
 /* ---------------- UTF-8 ---------------- */
@@ -276,6 +370,110 @@ static bool bk_txt_file_utf8(const char *path)
     return ok;
 }
 
+/* ---------------- 紧凑字符串池 ---------------- */
+
+static void bk_pool_init(bk_pool_t *pool)
+{
+    memset(pool, 0, sizeof(*pool));
+}
+
+static void bk_pool_free(bk_pool_t *pool)
+{
+    if (!pool) {
+        return;
+    }
+    if (pool->chunks) {
+        for (uint32_t i = 0; i < pool->nchunks; i++) {
+            bk_free(pool->chunks[i]);
+        }
+        bk_free(pool->chunks);
+    }
+    memset(pool, 0, sizeof(*pool));
+}
+
+static bool bk_pool_add(bk_pool_t *pool, const char *s, size_t len, uint32_t *off_out)
+{
+    if (!pool || !s || !len || len > 0x7FFFu) {
+        return false;
+    }
+    if (!pool->chunks) {
+        pool->chunks = bk_alloc((size_t)BK_POOL_MAX_CHUNKS * sizeof(char *));
+        if (!pool->chunks) {
+            return false;
+        }
+        memset(pool->chunks, 0, (size_t)BK_POOL_MAX_CHUNKS * sizeof(char *));
+    }
+    if (pool->nchunks == 0 || pool->used + len + 1 > BK_POOL_CHUNK) {
+        if (pool->nchunks >= BK_POOL_MAX_CHUNKS) {
+            return false;
+        }
+        char *chunk = bk_alloc(BK_POOL_CHUNK);
+        if (!chunk) {
+            return false;
+        }
+        pool->chunks[pool->nchunks++] = chunk;
+        pool->used = 0;
+    }
+    uint32_t ci = pool->nchunks - 1;
+    char *dst = pool->chunks[ci] + pool->used;
+    memcpy(dst, s, len);
+    dst[len] = 0;
+    if (off_out) {
+        *off_out = ci * BK_POOL_CHUNK + pool->used;
+    }
+    pool->used += (uint32_t)len + 1;
+    return true;
+}
+
+static const char *bk_pool_ptr(const bk_pool_t *pool, uint32_t off)
+{
+    if (!pool || !pool->chunks) {
+        return NULL;
+    }
+    uint32_t ci = off / BK_POOL_CHUNK;
+    uint32_t co = off % BK_POOL_CHUNK;
+    if (ci >= pool->nchunks) {
+        return NULL;
+    }
+    return pool->chunks[ci] + co;
+}
+
+static uint32_t bk_next_pow2(uint32_t n)
+{
+    uint32_t p = 1;
+    while (p < n && p < 0x80000000u) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static uint32_t bk_hash_bytes(const char *s, size_t len, bool lower)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (lower) {
+            c = (unsigned char)bk_ascii_lower(c);
+        }
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static const char *bk_zip_name(const book_t *book, uint32_t zi, size_t *len)
+{
+    if (!book || zi >= book->entry_count) {
+        return NULL;
+    }
+    const bk_zip_entry_t *e = &book->entries[zi];
+    const char *name = bk_pool_ptr(&book->pool, e->name_off);
+    if (len) {
+        *len = e->name_len;
+    }
+    return name;
+}
+
 /* ---------------- 路径 ---------------- */
 
 static bool bk_hex_digit(char c, unsigned *v)
@@ -297,20 +495,19 @@ static bool bk_hex_digit(char c, unsigned *v)
 
 /*
  * 把 rel 解析到归档路径：base 为目录（可为空），uri=true 时按 OPF href
- * 处理（去掉 #/?? 并解析 %XX）。结果不含前导 '/'，不允许越出归档根。
+ * 处理（去掉 #/? 并解析 %XX）。结果不含前导 '/'，不允许越出归档根。
  */
 static book_err_t bk_resolve_path(const char *base, const char *rel, bool uri,
-                                  char *out, size_t out_sz)
+                                  char *out, size_t out_sz, char *scratch, size_t scratch_sz)
 {
     if (!rel || !out || !out_sz) {
         return BOOK_ERR_ARG;
     }
     out[0] = 0;
-    char decoded[BOOK_PATH_MAX];
     const char *src = rel;
     if (uri) {
         size_t raw_len = strcspn(rel, "#?");
-        if (raw_len >= sizeof(decoded)) {
+        if (!scratch || raw_len >= scratch_sz) {
             return BOOK_ERR_TOO_LARGE;
         }
         size_t di = 0;
@@ -326,10 +523,10 @@ static book_err_t bk_resolve_path(const char *base, const char *rel, bool uri,
             if (!c) {
                 return BOOK_ERR_FORMAT;
             }
-            decoded[di++] = (char)c;
+            scratch[di++] = (char)c;
         }
-        decoded[di] = 0;
-        src = decoded;
+        scratch[di] = 0;
+        src = scratch;
     }
     if (src[0] == '/') {
         base = "";
@@ -410,6 +607,68 @@ static void bk_dirname(const char *path, char *out, size_t out_sz)
     }
     memcpy(out, path, n);
     out[n] = 0;
+}
+
+static bool bk_has_text_suffix(const char *href)
+{
+    return bk_ends_with_ci(href, ".xhtml") || bk_ends_with_ci(href, ".html") ||
+           bk_ends_with_ci(href, ".htm");
+}
+
+static bool bk_media_type_is(const char *mt, const char *want)
+{
+    if (!mt || !want) {
+        return false;
+    }
+    while (bk_is_space(*mt)) {
+        mt++;
+    }
+    const char *e = mt;
+    while (*e && *e != ';' && !bk_is_space(*e)) {
+        e++;
+    }
+    size_t n = (size_t)(e - mt);
+    return strlen(want) == n && bk_ci_equal_n(mt, want, n);
+}
+
+static bool bk_media_is_xhtml(const char *mt)
+{
+    return bk_media_type_is(mt, "application/xhtml+xml") ||
+           bk_media_type_is(mt, "text/html");
+}
+
+static bool bk_media_is_ncx(const char *mt)
+{
+    return bk_media_type_is(mt, "application/x-dtbncx+xml");
+}
+
+static bool bk_media_is_opf(const char *mt)
+{
+    return bk_media_type_is(mt, "application/oebps-package+xml");
+}
+
+static bool bk_props_has_token(const char *props, const char *token)
+{
+    if (!props || !token) {
+        return false;
+    }
+    const char *p = props;
+    size_t tl = strlen(token);
+    while (*p) {
+        while (*p && bk_is_space(*p)) {
+            p++;
+        }
+        const char *e = p;
+        while (*e && !bk_is_space(*e)) {
+            e++;
+        }
+        size_t n = (size_t)(e - p);
+        if (n == tl && bk_ci_equal_n(p, token, tl)) {
+            return true;
+        }
+        p = e;
+    }
+    return false;
 }
 
 /* ---------------- XML tokenizer ---------------- */
@@ -817,29 +1076,22 @@ static int bk_xml_attr(const char *attrs, size_t len, const char *wanted,
     return 0;
 }
 
-typedef struct {
-    char *buf;
-    size_t len;
-    size_t cap;
-    bool overflow;
-} bk_text_t;
-
-static void bk_tb_byte(bk_text_t *t, char c)
+static int bk_xml_attr2(const char *attrs, size_t len, const char *wanted1,
+                        const char *wanted2, char *out, size_t out_sz)
 {
-    if (t->len < t->cap) {
-        t->buf[t->len++] = c;
-    } else {
-        t->overflow = true;
+    int r = bk_xml_attr(attrs, len, wanted1, out, out_sz);
+    if (r == 0 && wanted2) {
+        r = bk_xml_attr(attrs, len, wanted2, out, out_sz);
     }
+    return r;
 }
 
-static void bk_tb_utf8(bk_text_t *t, uint32_t cp)
+static void bk_text_init(bk_text_t *t, char *buf, size_t cap)
 {
-    char tmp[4];
-    size_t n = bk_utf8_encode(cp, tmp);
-    for (size_t i = 0; i < n; i++) {
-        bk_tb_byte(t, tmp[i]);
-    }
+    t->buf = buf;
+    t->len = 0;
+    t->cap = cap;
+    t->overflow = false;
 }
 
 static void bk_tb_space(bk_text_t *t)
@@ -851,7 +1103,11 @@ static void bk_tb_space(bk_text_t *t)
     if (last == ' ' || last == '\n' || last == '\t') {
         return;
     }
-    bk_tb_byte(t, ' ');
+    if (t->len >= t->cap) {
+        t->overflow = true;
+        return;
+    }
+    t->buf[t->len++] = ' ';
 }
 
 static void bk_tb_break(bk_text_t *t)
@@ -860,14 +1116,18 @@ static void bk_tb_break(bk_text_t *t)
         t->len--;
     }
     if (t->len && t->buf[t->len - 1] != '\n') {
-        bk_tb_byte(t, '\n');
+        if (t->len >= t->cap) {
+            t->overflow = true;
+            return;
+        }
+        t->buf[t->len++] = '\n';
     }
 }
 
 static void bk_append_plain(bk_text_t *t, const char *p, size_t n, bool decode)
 {
     size_t i = 0;
-    while (i < n) {
+    while (i < n && !t->overflow) {
         unsigned char c = (unsigned char)p[i];
         if (bk_is_text_space(c)) {
             bk_tb_space(t);
@@ -881,14 +1141,25 @@ static void bk_append_plain(bk_text_t *t, const char *p, size_t n, bool decode)
                 if (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n' || cp == '\f') {
                     bk_tb_space(t);
                 } else {
-                    bk_tb_utf8(t, cp);
+                    char tmp[4];
+                    size_t need = bk_utf8_encode(cp, tmp);
+                    if (t->len + need > t->cap) {
+                        t->overflow = true;
+                        break;
+                    }
+                    memcpy(t->buf + t->len, tmp, need);
+                    t->len += need;
                 }
                 i += used;
                 continue;
             }
         }
         if (c < 0x80) {
-            bk_tb_byte(t, (char)c);
+            if (t->len >= t->cap) {
+                t->overflow = true;
+                break;
+            }
+            t->buf[t->len++] = (char)c;
             i++;
         } else {
             size_t need = 1;
@@ -902,12 +1173,25 @@ static void bk_append_plain(bk_text_t *t, const char *p, size_t n, bool decode)
             if (need > n - i) {
                 need = n - i;
             }
-            for (size_t k = 0; k < need; k++) {
-                bk_tb_byte(t, p[i + k]);
+            if (t->len + need > t->cap) {
+                t->overflow = true;
+                break;
             }
+            memcpy(t->buf + t->len, p + i, need);
+            t->len += need;
             i += need;
         }
     }
+}
+
+static bool bk_text_finish(bk_text_t *t)
+{
+    while (t->len && (t->buf[t->len - 1] == ' ' || t->buf[t->len - 1] == '\n' ||
+                      t->buf[t->len - 1] == '\t')) {
+        t->len--;
+    }
+    t->buf[t->len] = 0;
+    return t->len > 0 && bk_utf8_valid(t->buf, t->len, true);
 }
 
 static bool bk_tag_in(const char *name, size_t len, const char *const *list)
@@ -951,7 +1235,8 @@ static book_err_t bk_xhtml_to_text(const char *input, size_t len, char **out, si
     if (!buf) {
         return BOOK_ERR_NO_MEM;
     }
-    bk_text_t t = {buf, 0, len, false};
+    bk_text_t t;
+    bk_text_init(&t, buf, len);
     int skip_depth = 0;
     bk_tok_t tok;
     int r;
@@ -978,8 +1263,7 @@ static book_err_t bk_xhtml_to_text(const char *input, size_t len, char **out, si
             if (skip_depth > 0) {
                 continue;
             }
-            bool block = bk_tag_in(local, local_len, bk_block_tags);
-            if (block) {
+            if (bk_tag_in(local, local_len, bk_block_tags)) {
                 bk_tb_break(&t);
             }
         } else if (skip_depth == 0) {
@@ -1000,37 +1284,7 @@ static book_err_t bk_xhtml_to_text(const char *input, size_t len, char **out, si
     return BOOK_OK;
 }
 
-/* ---------------- ZIP / 无损解压 ---------------- */
-
-static bool bk_read_at(FILE *fp, uint64_t off, void *buf, size_t n)
-{
-    if (!fp || off > (uint64_t)LONG_MAX) {
-        return false;
-    }
-    if (fseek(fp, (long)off, SEEK_SET) != 0) {
-        return false;
-    }
-    return !n || fread(buf, 1, n, fp) == n;
-}
-
-static book_err_t bk_file_size(FILE *fp, uint64_t *size)
-{
-    if (!fp || !size) {
-        return BOOK_ERR_ARG;
-    }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        return BOOK_ERR_IO;
-    }
-    long n = ftell(fp);
-    if (n < 0) {
-        return BOOK_ERR_IO;
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0) {
-        return BOOK_ERR_IO;
-    }
-    *size = (uint64_t)n;
-    return BOOK_OK;
-}
+/* ---------------- CRC / 压缩 ---------------- */
 
 #if defined(BOOK_HOST_TEST)
 static uint32_t bk_crc32(const void *data, size_t len)
@@ -1106,6 +1360,155 @@ static bool bk_inflate_raw(const uint8_t *src, size_t src_len, uint8_t *dst, siz
 #endif
 }
 
+/* 仅解出正文前缀，用于按需标题提取，不校验整章 CRC。 */
+static bool bk_inflate_raw_prefix(const uint8_t *src, size_t src_len, uint8_t *dst,
+                                  size_t dst_cap, size_t *produced)
+{
+    *produced = 0;
+    if (!dst_cap) {
+        return false;
+    }
+#if defined(BOOK_HOST_TEST)
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+        return false;
+    }
+    zs.next_in = (Bytef *)src;
+    zs.avail_in = (uInt)src_len;
+    zs.next_out = dst;
+    zs.avail_out = (uInt)dst_cap;
+    int rc;
+    for (;;) {
+        rc = inflate(&zs, Z_NO_FLUSH);
+        if (rc == Z_STREAM_END) {
+            break;
+        }
+        if (rc == Z_OK) {
+            if (zs.avail_out == 0 || zs.avail_in == 0) {
+                break;
+            }
+            continue;
+        }
+        if (rc == Z_BUF_ERROR) {
+            break;
+        }
+        break;
+    }
+    *produced = dst_cap - zs.avail_out;
+    bool ok = rc == Z_STREAM_END || rc == Z_OK || rc == Z_BUF_ERROR;
+    inflateEnd(&zs);
+    return ok;
+#else
+    tinfl_decompressor *d = bk_alloc(sizeof(*d));
+    if (!d) {
+        return false;
+    }
+    tinfl_init(d);
+    const mz_uint8 *in = (const mz_uint8 *)src;
+    size_t in_left = src_len;
+    size_t made = 0;
+    bool ok = false;
+    for (;;) {
+        size_t in_bytes = in_left;
+        size_t out_bytes = dst_cap - made;
+        tinfl_status st = tinfl_decompress(d, in, &in_bytes, (mz_uint8 *)dst,
+                                           (mz_uint8 *)dst + made, &out_bytes,
+                                           TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF |
+                                           TINFL_FLAG_HAS_MORE_INPUT);
+        in += in_bytes;
+        in_left -= in_bytes;
+        made += out_bytes;
+        if (st == TINFL_STATUS_DONE) {
+            ok = true;
+            break;
+        }
+        if (st == TINFL_STATUS_HAS_MORE_OUTPUT) {
+            if (made == dst_cap) {
+                ok = true;
+                break;
+            }
+            continue;
+        }
+        if (st == TINFL_STATUS_NEEDS_MORE_INPUT) {
+            if (!in_left) {
+                ok = true;
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    bk_free(d);
+    *produced = made;
+    return ok;
+#endif
+}
+
+/* ---------------- ZIP 目录 ---------------- */
+
+static bool bk_zip_hash_insert(book_t *book, uint32_t zi)
+{
+    if (!book->zip_hash || !book->zip_hash_size || zi >= book->entry_count) {
+        return false;
+    }
+    const bk_zip_entry_t *e = &book->entries[zi];
+    const char *name = bk_pool_ptr(&book->pool, e->name_off);
+    if (!name) {
+        return false;
+    }
+    uint32_t mask = book->zip_hash_size - 1;
+    uint32_t pos = bk_hash_bytes(name, e->name_len, true) & mask;
+    for (uint32_t probes = 0; probes < book->zip_hash_size; probes++) {
+        if (book->zip_hash[pos] == BK_BAD_U32) {
+            book->zip_hash[pos] = zi;
+            return true;
+        }
+        pos = (pos + 1) & mask;
+    }
+    return false;
+}
+
+static bool bk_zip_lookup(const book_t *book, const char *name, uint32_t *zi_out)
+{
+    if (!book || !name || !book->zip_hash || !book->zip_hash_size) {
+        return false;
+    }
+    size_t len = strlen(name);
+    uint32_t mask = book->zip_hash_size - 1;
+    uint32_t pos = bk_hash_bytes(name, len, true) & mask;
+    uint32_t ci_match = BK_BAD_U32;
+    for (uint32_t probes = 0; probes < book->zip_hash_size; probes++) {
+        uint32_t zi = book->zip_hash[pos];
+        if (zi == BK_BAD_U32) {
+            break;
+        }
+        if (zi < book->entry_count) {
+            const bk_zip_entry_t *e = &book->entries[zi];
+            const char *ename = bk_pool_ptr(&book->pool, e->name_off);
+            if (ename && e->name_len == len && bk_ci_equal_n(ename, name, len)) {
+                if (memcmp(ename, name, len) == 0) {
+                    if (zi_out) {
+                        *zi_out = zi;
+                    }
+                    return true;
+                }
+                if (ci_match == BK_BAD_U32) {
+                    ci_match = zi;
+                }
+            }
+        }
+        pos = (pos + 1) & mask;
+    }
+    if (ci_match != BK_BAD_U32) {
+        if (zi_out) {
+            *zi_out = ci_match;
+        }
+        return true;
+    }
+    return false;
+}
+
 static book_err_t bk_zip_load(book_t *book)
 {
     if (!book || !book->fp || book->file_size < 22) {
@@ -1118,7 +1521,6 @@ static book_err_t bk_zip_load(book_t *book)
     if (!tail) {
         return BOOK_ERR_NO_MEM;
     }
-    book_err_t err = BOOK_OK;
     if (!bk_read_at(book->fp, (uint64_t)book->file_size - tail_len, tail, tail_len)) {
         bk_free(tail);
         return BOOK_ERR_IO;
@@ -1160,30 +1562,50 @@ static book_err_t bk_zip_load(book_t *book)
         return BOOK_ERR_TOO_MANY;
     }
     if (!cd_size || cd_size > BK_ZIP_MAX_CENTRAL ||
-        (uint64_t)cd_off + cd_size > book->file_size) {
+        (uint64_t)cd_off + cd_size > book->file_size ||
+        (uint64_t)total * 46u > cd_size) {
         return BOOK_ERR_FORMAT;
     }
-    uint8_t *cd = bk_alloc(cd_size);
-    if (!cd) {
+    uint32_t table_size = bk_next_pow2((uint32_t)total * 2u);
+    if (table_size < 2) {
+        table_size = 2;
+    }
+    book->entries = bk_alloc((size_t)total * sizeof(*book->entries));
+    if (!book->entries) {
         return BOOK_ERR_NO_MEM;
     }
-    if (!bk_read_at(book->fp, cd_off, cd, cd_size)) {
-        bk_free(cd);
+    book->zip_hash = bk_alloc((size_t)table_size * sizeof(*book->zip_hash));
+    if (!book->zip_hash) {
+        return BOOK_ERR_NO_MEM;
+    }
+    book->zip_hash_size = table_size;
+    for (uint32_t i = 0; i < table_size; i++) {
+        book->zip_hash[i] = BK_BAD_U32;
+    }
+    char *raw = bk_alloc(BK_PATH_MAX);
+    char *norm = bk_alloc(BK_PATH_MAX);
+    if (!raw || !norm) {
+        bk_free(raw);
+        bk_free(norm);
+        return BOOK_ERR_NO_MEM;
+    }
+    if (fseek(book->fp, (long)cd_off, SEEK_SET) != 0) {
+        bk_free(raw);
+        bk_free(norm);
         return BOOK_ERR_IO;
     }
-    bk_zip_entry_t *entries = bk_alloc((size_t)total * sizeof(*entries));
-    if (!entries) {
-        bk_free(cd);
-        return BOOK_ERR_NO_MEM;
-    }
-    size_t pos = 0;
-    int stored = 0;
+    uint64_t pos = 0;
+    book_err_t err = BOOK_OK;
     for (uint16_t i = 0; i < total; i++) {
         if (pos + 46u > cd_size) {
             err = BOOK_ERR_FORMAT;
             break;
         }
-        const uint8_t *h = cd + pos;
+        uint8_t h[46];
+        if (fread(h, 1, sizeof(h), book->fp) != sizeof(h)) {
+            err = BOOK_ERR_IO;
+            break;
+        }
         if (bk_get32(h) != BK_CENTRAL_SIG) {
             err = BOOK_ERR_FORMAT;
             break;
@@ -1198,6 +1620,12 @@ static book_err_t bk_zip_load(book_t *book)
         uint16_t clen = bk_get16(h + 32);
         uint16_t disk_start = bk_get16(h + 34);
         uint32_t local_off = bk_get32(h + 42);
+        uint64_t variable = (uint64_t)nlen + elen + clen;
+        if (pos + 46u + variable > cd_size) {
+            err = BOOK_ERR_FORMAT;
+            break;
+        }
+        pos += 46u + variable;
         if (flags & 0x0001u || flags & 0x0040u || method == 99u) {
             err = BOOK_ERR_ENCRYPTED;
             break;
@@ -1211,74 +1639,81 @@ static book_err_t bk_zip_load(book_t *book)
             err = BOOK_ERR_UNSUPPORTED;
             break;
         }
-        if (!nlen || nlen >= BOOK_PATH_MAX) {
-            err = BOOK_ERR_TOO_LARGE;
+        bool readable_name = nlen > 0 && nlen < BK_PATH_MAX;
+        if (readable_name) {
+            if (fread(raw, 1, nlen, book->fp) != nlen) {
+                err = BOOK_ERR_IO;
+                break;
+            }
+            raw[nlen] = 0;
+        } else if (fseek(book->fp, (long)nlen, SEEK_CUR) != 0) {
+            err = BOOK_ERR_IO;
             break;
         }
-        size_t variable = (size_t)nlen + elen + clen;
-        if (pos + 46u + variable > cd_size) {
-            err = BOOK_ERR_FORMAT;
+        if ((uint64_t)elen + clen &&
+            fseek(book->fp, (long)((uint32_t)elen + clen), SEEK_CUR) != 0) {
+            err = BOOK_ERR_IO;
             break;
         }
-        const char *raw = (const char *)(h + 46);
-        if (memchr(raw, 0, nlen)) {
-            err = BOOK_ERR_FORMAT;
-            break;
-        }
-        if ((uint64_t)local_off + 30u > book->file_size) {
-            err = BOOK_ERR_FORMAT;
-            break;
-        }
-        pos += 46u + variable;
-        if (raw[nlen - 1] == '/') {
+        if (!readable_name || memchr(raw, 0, nlen) ||
+            raw[nlen - 1] == '/' ||
+            bk_resolve_path("", raw, false, norm, BK_PATH_MAX, NULL, 0) != BOOK_OK) {
             continue;
         }
-        char raw_name[BOOK_PATH_MAX];
-        memcpy(raw_name, raw, nlen);
-        raw_name[nlen] = 0;
-        bk_zip_entry_t *e = &entries[stored];
-        memset(e, 0, sizeof(*e));
-        if (bk_resolve_path("", raw_name, false, e->name, sizeof(e->name)) != BOOK_OK) {
+        if ((uint64_t)local_off + 30u > book->file_size ||
+            (uint64_t)local_off + 30u + nlen > book->file_size) {
+            continue;
+        }
+        size_t norm_len = strlen(norm);
+        if (book->entry_count >= total) {
             err = BOOK_ERR_FORMAT;
             break;
         }
+        bk_zip_entry_t *e = &book->entries[book->entry_count];
+        memset(e, 0, sizeof(*e));
         e->local_off = local_off;
         e->comp_size = comp;
         e->uncomp_size = uncomp;
         e->crc = crc;
-        e->method = method;
-        stored++;
+        e->method = (uint8_t)method;
+        uint32_t name_off;
+        if (!bk_pool_add(&book->pool, norm, norm_len, &name_off)) {
+            err = BOOK_ERR_TOO_LARGE;
+            break;
+        }
+        e->name_off = name_off;
+        e->name_len = (uint16_t)norm_len;
+        book->entry_count++;
+        if (!bk_zip_hash_insert(book, book->entry_count - 1)) {
+            err = BOOK_ERR_NO_MEM;
+            break;
+        }
     }
-    bk_free(cd);
-    if (err != BOOK_OK) {
-        bk_free(entries);
-        return err;
+    bk_free(raw);
+    bk_free(norm);
+    return err;
+}
+
+static book_err_t bk_zip_entry_data(book_t *book, const bk_zip_entry_t *e, uint64_t *off_out)
+{
+    uint8_t local[30];
+    if (!book || !book->fp || !e || !off_out ||
+        !bk_read_at(book->fp, e->local_off, local, sizeof(local)) ||
+        bk_get32(local) != BK_LOCAL_SIG) {
+        return BOOK_ERR_FORMAT;
     }
-    book->entries = entries;
-    book->entry_count = stored;
+    uint16_t nlen = bk_get16(local + 26);
+    uint16_t elen = bk_get16(local + 28);
+    uint64_t data_off = (uint64_t)e->local_off + 30u + nlen + elen;
+    if (data_off + e->comp_size > book->file_size) {
+        return BOOK_ERR_FORMAT;
+    }
+    *off_out = data_off;
     return BOOK_OK;
 }
 
-static bk_zip_entry_t *bk_zip_find(book_t *book, const char *name)
-{
-    if (!book || !name) {
-        return NULL;
-    }
-    for (int i = 0; i < book->entry_count; i++) {
-        if (strcmp(book->entries[i].name, name) == 0) {
-            return &book->entries[i];
-        }
-    }
-    for (int i = 0; i < book->entry_count; i++) {
-        if (bk_ci_equal(book->entries[i].name, name)) {
-            return &book->entries[i];
-        }
-    }
-    return NULL;
-}
-
-static book_err_t bk_zip_read(book_t *book, const bk_zip_entry_t *e, size_t cap,
-                              uint8_t **out, size_t *out_len)
+static book_err_t bk_zip_read_full(book_t *book, const bk_zip_entry_t *e, size_t cap,
+                                   uint8_t **out, size_t *out_len)
 {
     if (!book || !book->fp || !e || !out || !out_len) {
         return BOOK_ERR_ARG;
@@ -1292,16 +1727,10 @@ static book_err_t bk_zip_read(book_t *book, const bk_zip_entry_t *e, size_t cap,
     if ((uint64_t)e->comp_size > comp_limit) {
         return BOOK_ERR_TOO_LARGE;
     }
-    uint8_t local[30];
-    if (!bk_read_at(book->fp, e->local_off, local, sizeof(local)) ||
-        bk_get32(local) != BK_LOCAL_SIG) {
-        return BOOK_ERR_FORMAT;
-    }
-    uint16_t nlen = bk_get16(local + 26);
-    uint16_t elen = bk_get16(local + 28);
-    uint64_t data_off = (uint64_t)e->local_off + 30u + nlen + elen;
-    if (data_off + e->comp_size > book->file_size) {
-        return BOOK_ERR_FORMAT;
+    uint64_t data_off = 0;
+    book_err_t err = bk_zip_entry_data(book, e, &data_off);
+    if (err != BOOK_OK) {
+        return err;
     }
     size_t need = (size_t)e->uncomp_size;
     uint8_t *dst = bk_alloc(need + 1);
@@ -1352,23 +1781,66 @@ static book_err_t bk_zip_read(book_t *book, const bk_zip_entry_t *e, size_t cap,
     return BOOK_OK;
 }
 
-/* ---------------- OPF / container ---------------- */
-
-static book_err_t bk_zip_read_name(book_t *book, const char *name, size_t cap,
-                                   char **out, size_t *out_len)
+static book_err_t bk_zip_read_prefix(book_t *book, const bk_zip_entry_t *e, size_t cap,
+                                     uint8_t **out, size_t *out_len)
 {
-    bk_zip_entry_t *e = bk_zip_find(book, name);
-    if (!e) {
-        return BOOK_ERR_FORMAT;
+    if (!book || !book->fp || !e || !out || !out_len || !cap) {
+        return BOOK_ERR_ARG;
     }
-    uint8_t *data = NULL;
-    size_t len = 0;
-    book_err_t err = bk_zip_read(book, e, cap, &data, &len);
+    *out = NULL;
+    *out_len = 0;
+    uint64_t data_off = 0;
+    book_err_t err = bk_zip_entry_data(book, e, &data_off);
     if (err != BOOK_OK) {
         return err;
     }
-    *out = (char *)data;
-    *out_len = len;
+    uint8_t *dst = bk_alloc(cap + 1);
+    if (!dst) {
+        return BOOK_ERR_NO_MEM;
+    }
+    size_t made = 0;
+    if (e->method == 0) {
+        if (e->comp_size != e->uncomp_size) {
+            bk_free(dst);
+            return BOOK_ERR_FORMAT;
+        }
+        size_t n = e->uncomp_size < cap ? (size_t)e->uncomp_size : cap;
+        if (n && !bk_read_at(book->fp, data_off, dst, n)) {
+            bk_free(dst);
+            return BOOK_ERR_IO;
+        }
+        made = n;
+    } else if (e->method == 8) {
+        if (!e->comp_size) {
+            bk_free(dst);
+            return BOOK_ERR_FORMAT;
+        }
+        size_t avail = e->comp_size < BK_LABEL_COMP_PREFIX
+                           ? (size_t)e->comp_size
+                           : (size_t)BK_LABEL_COMP_PREFIX;
+        uint8_t *src = bk_alloc(avail);
+        if (!src) {
+            bk_free(dst);
+            return BOOK_ERR_NO_MEM;
+        }
+        if (!bk_read_at(book->fp, data_off, src, avail)) {
+            bk_free(src);
+            bk_free(dst);
+            return BOOK_ERR_IO;
+        }
+        bool ok = bk_inflate_raw_prefix(src, avail, dst, cap, &made);
+        bk_free(src);
+        if (!ok) {
+            bk_free(dst);
+            return BOOK_ERR_FORMAT;
+        }
+    } else {
+        bk_free(dst);
+        return BOOK_ERR_UNSUPPORTED;
+    }
+    dst[made] = 0;
+    *out = dst;
+    *out_len = made;
     return BOOK_OK;
 }
 
@@ -1382,51 +1854,46 @@ static const char *bk_skip_bom(const char *data, size_t *len)
     return data;
 }
 
-static bool bk_has_text_suffix(const char *href)
-{
-    return bk_ends_with_ci(href, ".xhtml") || bk_ends_with_ci(href, ".html") ||
-           bk_ends_with_ci(href, ".htm");
-}
+/* ---------------- 容器与 OPF ---------------- */
 
-static bool bk_media_is_xhtml(const char *mt)
+static book_err_t bk_parse_container(book_t *book, uint32_t *opf_index_out)
 {
-    if (!mt) {
-        return false;
+    uint32_t ci = 0;
+    if (!bk_zip_lookup(book, "META-INF/container.xml", &ci)) {
+        return BOOK_ERR_FORMAT;
     }
-    while (bk_is_space(*mt)) {
-        mt++;
-    }
-    size_t n = 0;
-    while (mt[n] && mt[n] != ';' && !bk_is_space(mt[n])) {
-        n++;
-    }
-    return (n == 21 && bk_ci_equal_n(mt, "application/xhtml+xml", 21)) ||
-           (n == 9 && bk_ci_equal_n(mt, "text/html", 9));
-}
-
-static book_err_t bk_parse_container(book_t *book, char *opf_path, size_t opf_sz)
-{
-    char *data = NULL;
+    uint8_t *data_u8 = NULL;
     size_t len = 0;
-    book_err_t err = bk_zip_read_name(book, "META-INF/container.xml",
-                                      BOOK_MAX_META_BYTES, &data, &len);
+    book_err_t err = bk_zip_read_full(book, &book->entries[ci], BOOK_MAX_META_BYTES,
+                                      &data_u8, &len);
     if (err != BOOK_OK) {
         return err;
     }
+    char *data = (char *)data_u8;
     if (memchr(data, 0, len) || !bk_utf8_valid(data, len, true)) {
         bk_free(data);
         return BOOK_ERR_UTF8;
     }
     const char *p = bk_skip_bom(data, &len);
     const char *end = p + len;
-    char first[BOOK_PATH_MAX] = {0};
-    char preferred[BOOK_PATH_MAX] = {0};
+    char *raw = bk_alloc(BK_PATH_MAX);
+    char *resolved = bk_alloc(BK_PATH_MAX);
+    char *scratch = bk_alloc(BK_PATH_MAX);
+    if (!raw || !resolved || !scratch) {
+        bk_free(raw);
+        bk_free(resolved);
+        bk_free(scratch);
+        bk_free(data);
+        return BOOK_ERR_NO_MEM;
+    }
+    uint32_t first = BK_BAD_U32;
+    uint32_t preferred = BK_BAD_U32;
     bk_tok_t tok;
     int r;
     while ((r = bk_xml_next(&p, end, &tok)) != 0) {
         if (r < 0) {
-            bk_free(data);
-            return BOOK_ERR_FORMAT;
+            err = BOOK_ERR_FORMAT;
+            break;
         }
         if (tok.kind != BK_TOK_START) {
             continue;
@@ -1437,73 +1904,147 @@ static book_err_t bk_parse_container(book_t *book, char *opf_path, size_t opf_sz
         if (!bk_name_is(local, local_len, "rootfile")) {
             continue;
         }
-        char raw[BOOK_PATH_MAX];
         char media[96];
-        int a = bk_xml_attr(tok.attrs, tok.attrs_len, "full-path", raw, sizeof(raw));
-        if (a < 0) {
-            bk_free(data);
-            return BOOK_ERR_FORMAT;
-        }
-        if (a != 1 || !raw[0]) {
+        int fa = bk_xml_attr(tok.attrs, tok.attrs_len, "full-path", raw, BK_PATH_MAX);
+        if (fa != 1) {
             continue;
         }
-        int m = bk_xml_attr(tok.attrs, tok.attrs_len, "media-type", media, sizeof(media));
-        if (m < 0) {
-            bk_free(data);
-            return BOOK_ERR_FORMAT;
+        int ma = bk_xml_attr(tok.attrs, tok.attrs_len, "media-type", media, sizeof(media));
+        if (ma < 0) {
+            continue;
         }
-        char resolved[BOOK_PATH_MAX];
-        err = bk_resolve_path("", raw, true, resolved, sizeof(resolved));
-        if (err != BOOK_OK) {
-            bk_free(data);
-            return err;
+        if (bk_resolve_path("", raw, true, resolved, BK_PATH_MAX,
+                            scratch, BK_PATH_MAX) != BOOK_OK) {
+            continue;
         }
-        bool wanted = m == 1 &&
-                      bk_ci_equal(media, "application/oebps-package+xml");
-        if (wanted && !preferred[0]) {
-            snprintf(preferred, sizeof(preferred), "%s", resolved);
-        } else if (!first[0]) {
-            snprintf(first, sizeof(first), "%s", resolved);
+        uint32_t zi = 0;
+        if (!bk_zip_lookup(book, resolved, &zi)) {
+            continue;
+        }
+        if (ma == 1 && bk_media_is_opf(media)) {
+            if (preferred == BK_BAD_U32) {
+                preferred = zi;
+            }
+        } else if (first == BK_BAD_U32) {
+            first = zi;
         }
     }
-    const char *choice = preferred[0] ? preferred : first;
-    if (!choice[0] || !bk_zip_find(book, choice) || strlen(choice) >= opf_sz) {
-        bk_free(data);
-        return BOOK_ERR_FORMAT;
-    }
-    memcpy(opf_path, choice, strlen(choice) + 1);
+    bk_free(raw);
+    bk_free(resolved);
+    bk_free(scratch);
     bk_free(data);
-    return BOOK_OK;
-}
-
-static book_err_t bk_parse_opf(book_t *book, const char *opf_path)
-{
-    char *data = NULL;
-    size_t len = 0;
-    book_err_t err = bk_zip_read_name(book, opf_path, BOOK_MAX_META_BYTES, &data, &len);
     if (err != BOOK_OK) {
         return err;
     }
-    if (memchr(data, 0, len) || !bk_utf8_valid(data, len, true)) {
-        bk_free(data);
-        return BOOK_ERR_UTF8;
+    uint32_t choice = preferred != BK_BAD_U32 ? preferred : first;
+    if (choice == BK_BAD_U32) {
+        return BOOK_ERR_FORMAT;
     }
-    const char *doc = bk_skip_bom(data, &len);
-    const char *end = doc + len;
-    char *ids = bk_alloc((size_t)BOOK_MAX_CHAPTERS * BK_ID_MAX);
-    if (!ids) {
-        bk_free(data);
-        return BOOK_ERR_NO_MEM;
+    *opf_index_out = choice;
+    return BOOK_OK;
+}
+
+static void bk_manifest_map_free(bk_manifest_map_t *map)
+{
+    if (!map) {
+        return;
     }
+    bk_free(map->recs);
+    bk_free(map->table);
+    bk_pool_free(&map->ids);
+    memset(map, 0, sizeof(*map));
+}
+
+static bool bk_manifest_find(const bk_manifest_map_t *map, const char *id,
+                             uint32_t *rec_index)
+{
+    if (!map || !map->table || !map->table_size || !id) {
+        return false;
+    }
+    size_t id_len = strlen(id);
+    uint32_t mask = map->table_size - 1;
+    uint32_t pos = bk_hash_bytes(id, id_len, false) & mask;
+    for (uint32_t probes = 0; probes < map->table_size; probes++) {
+        int32_t ri = map->table[pos];
+        if (ri < 0) {
+            return false;
+        }
+        if ((uint32_t)ri < map->count) {
+            const bk_manifest_rec_t *rec = &map->recs[ri];
+            const char *rid = bk_pool_ptr(&map->ids, rec->id_off);
+            if (rid && rec->id_len == id_len && memcmp(rid, id, id_len) == 0) {
+                if (rec_index) {
+                    *rec_index = (uint32_t)ri;
+                }
+                return true;
+            }
+        }
+        pos = (pos + 1) & mask;
+    }
+    return false;
+}
+
+static bool bk_manifest_add(bk_manifest_map_t *map, const char *id, uint32_t zip_index,
+                            bool text_ok, bool is_nav, bool is_ncx)
+{
+    if (!map || !map->table || !id || !id[0] || map->count >= map->cap) {
+        return false;
+    }
+    if (bk_manifest_find(map, id, NULL)) {
+        return false;
+    }
+    size_t id_len = strlen(id);
+    uint32_t off = 0;
+    if (!bk_pool_add(&map->ids, id, id_len, &off)) {
+        return false;
+    }
+    uint32_t ri = map->count++;
+    bk_manifest_rec_t *rec = &map->recs[ri];
+    memset(rec, 0, sizeof(*rec));
+    rec->id_off = off;
+    rec->zip_index = (int32_t)zip_index;
+    rec->id_len = (uint16_t)id_len;
+    rec->text_ok = text_ok ? 1u : 0u;
+    rec->is_nav = is_nav ? 1u : 0u;
+    rec->is_ncx = is_ncx ? 1u : 0u;
+    uint32_t mask = map->table_size - 1;
+    uint32_t pos = bk_hash_bytes(id, id_len, false) & mask;
+    for (uint32_t probes = 0; probes < map->table_size; probes++) {
+        if (map->table[pos] < 0) {
+            map->table[pos] = (int32_t)ri;
+            return true;
+        }
+        pos = (pos + 1) & mask;
+    }
+    return false;
+}
+
+typedef struct {
+    char id[BK_ID_MAX];
+    char idref[BK_ID_MAX];
+    char linear[8];
+    char href[BK_PATH_MAX];
+    char resolved[BK_PATH_MAX];
+    char base[BK_PATH_MAX];
+    char scratch[BK_PATH_MAX];
+    char media[96];
+    char props[256];
+    char toc_id[BK_ID_MAX];
+} bk_opf_work_t;
+
+static book_err_t bk_opf_count(const char *doc, const char *end, bk_opf_work_t *w,
+                               uint32_t *item_count, uint32_t *spine_count)
+{
+    bool in_manifest = false;
+    bool in_spine = false;
+    uint32_t items = 0;
+    uint32_t spines = 0;
     const char *p = doc;
     bk_tok_t tok;
-    bool in_spine = false;
-    int count = 0;
     int r;
     while ((r = bk_xml_next(&p, end, &tok)) != 0) {
         if (r < 0) {
-            err = BOOK_ERR_FORMAT;
-            break;
+            return BOOK_ERR_FORMAT;
         }
         if (tok.kind != BK_TOK_START && tok.kind != BK_TOK_END) {
             continue;
@@ -1511,54 +2052,126 @@ static book_err_t bk_parse_opf(book_t *book, const char *opf_path)
         const char *local = NULL;
         size_t local_len = 0;
         bk_local_name(tok.name, tok.name_len, &local, &local_len);
+        bool start = tok.kind == BK_TOK_START;
+        if (bk_name_is(local, local_len, "manifest")) {
+            in_manifest = start && !tok.self_closing;
+            continue;
+        }
         if (bk_name_is(local, local_len, "spine")) {
-            in_spine = tok.kind == BK_TOK_START && !tok.self_closing;
+            if (start && !tok.self_closing) {
+                in_spine = true;
+                if (!w->toc_id[0]) {
+                    (void)bk_xml_attr(tok.attrs, tok.attrs_len, "toc", w->toc_id,
+                                      sizeof(w->toc_id));
+                }
+            } else {
+                in_spine = false;
+            }
             continue;
         }
-        if (!in_spine || tok.kind != BK_TOK_START ||
-            !bk_name_is(local, local_len, "itemref")) {
+        if (in_manifest && start && bk_name_is(local, local_len, "item")) {
+            if (++items > BK_MANIFEST_MAX) {
+                return BOOK_ERR_TOO_MANY;
+            }
             continue;
         }
-        char idref[BK_ID_MAX];
-        char linear[8];
-        int a = bk_xml_attr(tok.attrs, tok.attrs_len, "idref", idref, sizeof(idref));
-        if (a != 1 || !idref[0]) {
-            err = BOOK_ERR_FORMAT;
-            break;
+        if (in_spine && start && bk_name_is(local, local_len, "itemref")) {
+            int l = bk_xml_attr(tok.attrs, tok.attrs_len, "linear", w->linear,
+                                sizeof(w->linear));
+            if (l < 0) {
+                return BOOK_ERR_FORMAT;
+            }
+            if (l == 1 && bk_ci_equal(w->linear, "no")) {
+                continue;
+            }
+            if (++spines > BOOK_MAX_CHAPTERS) {
+                return BOOK_ERR_TOO_MANY;
+            }
         }
-        int l = bk_xml_attr(tok.attrs, tok.attrs_len, "linear", linear, sizeof(linear));
-        if (l < 0) {
-            err = BOOK_ERR_FORMAT;
-            break;
-        }
-        if (l == 1 && bk_ci_equal(linear, "no")) {
-            continue;
-        }
-        if (count >= BOOK_MAX_CHAPTERS) {
-            err = BOOK_ERR_TOO_MANY;
-            break;
-        }
-        memcpy(ids + (size_t)count * BK_ID_MAX, idref, strlen(idref) + 1);
-        count++;
     }
-    if (err == BOOK_OK && count == 0) {
+    *item_count = items;
+    *spine_count = spines;
+    return BOOK_OK;
+}
+
+static book_err_t bk_parse_opf(book_t *book, uint32_t opf_index, bk_toc_info_t *toc_out)
+{
+    if (toc_out) {
+        memset(toc_out, 0, sizeof(*toc_out));
+    }
+    uint8_t *data_u8 = NULL;
+    size_t len = 0;
+    book_err_t err = bk_zip_read_full(book, &book->entries[opf_index],
+                                      BOOK_MAX_META_BYTES, &data_u8, &len);
+    if (err != BOOK_OK) {
+        return err;
+    }
+    char *data = (char *)data_u8;
+    if (memchr(data, 0, len) || !bk_utf8_valid(data, len, true)) {
+        bk_free(data);
+        return BOOK_ERR_UTF8;
+    }
+    const char *doc = bk_skip_bom(data, &len);
+    const char *end = doc + len;
+    bk_opf_work_t *w = bk_alloc(sizeof(*w));
+    if (!w) {
+        bk_free(data);
+        return BOOK_ERR_NO_MEM;
+    }
+    memset(w, 0, sizeof(*w));
+    uint32_t item_count = 0;
+    uint32_t spine_count = 0;
+    err = bk_opf_count(doc, end, w, &item_count, &spine_count);
+    if (err != BOOK_OK) {
+        goto done;
+    }
+    if (!spine_count) {
         err = BOOK_ERR_NO_CHAPTERS;
+        goto done;
     }
-    char (*chapters)[BOOK_PATH_MAX] = NULL;
-    if (err == BOOK_OK) {
-        chapters = bk_alloc((size_t)count * BOOK_PATH_MAX);
-        if (!chapters) {
+    bk_manifest_map_t map;
+    memset(&map, 0, sizeof(map));
+    map.cap = item_count;
+    if (item_count) {
+        map.recs = bk_alloc((size_t)item_count * sizeof(*map.recs));
+        if (!map.recs) {
             err = BOOK_ERR_NO_MEM;
-        } else {
-            memset(chapters, 0, (size_t)count * BOOK_PATH_MAX);
+            goto done;
+        }
+        map.table_size = bk_next_pow2(item_count * 2u);
+        if (map.table_size < 2) {
+            map.table_size = 2;
+        }
+        map.table = bk_alloc((size_t)map.table_size * sizeof(*map.table));
+        if (!map.table) {
+            err = BOOK_ERR_NO_MEM;
+            bk_manifest_map_free(&map);
+            goto done;
+        }
+        for (uint32_t i = 0; i < map.table_size; i++) {
+            map.table[i] = -1;
         }
     }
-    if (err == BOOK_OK) {
-        char base[BOOK_PATH_MAX];
-        bk_dirname(opf_path, base, sizeof(base));
-        p = doc;
+    bk_chapter_t *chapters = bk_alloc((size_t)spine_count * sizeof(*chapters));
+    if (!chapters) {
+        err = BOOK_ERR_NO_MEM;
+        bk_manifest_map_free(&map);
+        goto done;
+    }
+    const char *opf_name = bk_zip_name(book, opf_index, NULL);
+    if (opf_name) {
+        bk_dirname(opf_name, w->base, sizeof(w->base));
+    }
+    uint32_t toc_nav_zip = BK_BAD_U32;
+    uint32_t toc_ncx_zip = BK_BAD_U32;
+    uint32_t manifest_items = 0;
+
+    /* 找到所有 manifest item，建立 id -> ZIP 索引哈希表。 */
+    {
         bool in_manifest = false;
-        int filled = 0;
+        const char *p = doc;
+        bk_tok_t tok;
+        int r;
         while ((r = bk_xml_next(&p, end, &tok)) != 0) {
             if (r < 0) {
                 err = BOOK_ERR_FORMAT;
@@ -1570,79 +2183,562 @@ static book_err_t bk_parse_opf(book_t *book, const char *opf_path)
             const char *local = NULL;
             size_t local_len = 0;
             bk_local_name(tok.name, tok.name_len, &local, &local_len);
+            bool start = tok.kind == BK_TOK_START;
             if (bk_name_is(local, local_len, "manifest")) {
-                in_manifest = tok.kind == BK_TOK_START && !tok.self_closing;
+                in_manifest = start && !tok.self_closing;
                 continue;
             }
-            if (!in_manifest || tok.kind != BK_TOK_START ||
-                !bk_name_is(local, local_len, "item")) {
+            if (!in_manifest || !start || !bk_name_is(local, local_len, "item")) {
                 continue;
             }
-            char id[BK_ID_MAX];
-            int a = bk_xml_attr(tok.attrs, tok.attrs_len, "id", id, sizeof(id));
-            if (a < 0) {
-                err = BOOK_ERR_FORMAT;
+            if (++manifest_items > BK_MANIFEST_MAX) {
+                err = BOOK_ERR_TOO_MANY;
                 break;
             }
-            if (a != 1 || !id[0]) {
-                continue;
-            }
-            bool needed = false;
-            for (int i = 0; i < count; i++) {
-                if (strcmp(id, ids + (size_t)i * BK_ID_MAX) == 0) {
-                    needed = true;
-                    break;
+            w->id[0] = 0;
+            w->href[0] = 0;
+            w->media[0] = 0;
+            w->props[0] = 0;
+            int ia = bk_xml_attr(tok.attrs, tok.attrs_len, "id", w->id, sizeof(w->id));
+            int ha = bk_xml_attr(tok.attrs, tok.attrs_len, "href", w->href, sizeof(w->href));
+            int ma = bk_xml_attr(tok.attrs, tok.attrs_len, "media-type", w->media,
+                                 sizeof(w->media));
+            int pa = bk_xml_attr(tok.attrs, tok.attrs_len, "properties", w->props,
+                                 sizeof(w->props));
+            int32_t zi = -1;
+            if (ha == 1 && w->href[0] &&
+                bk_resolve_path(w->base, w->href, true, w->resolved, BK_PATH_MAX,
+                                w->scratch, BK_PATH_MAX) == BOOK_OK) {
+                uint32_t found = 0;
+                if (bk_zip_lookup(book, w->resolved, &found)) {
+                    zi = (int32_t)found;
                 }
             }
-            if (!needed) {
-                continue;
+            bool text_ok = false;
+            if (ma == 1 && w->media[0]) {
+                text_ok = bk_media_is_xhtml(w->media);
+            } else if (ha == 1) {
+                text_ok = bk_has_text_suffix(w->href);
             }
-            char href[BOOK_PATH_MAX];
-            char media[96];
-            int h = bk_xml_attr(tok.attrs, tok.attrs_len, "href", href, sizeof(href));
-            int m = bk_xml_attr(tok.attrs, tok.attrs_len, "media-type", media, sizeof(media));
-            if (h != 1 || !href[0] || m < 0) {
+            bool is_nav = pa == 1 && bk_props_has_token(w->props, "nav");
+            bool is_ncx = ma == 1 && bk_media_is_ncx(w->media);
+            if (is_nav && zi >= 0 && toc_nav_zip == BK_BAD_U32) {
+                toc_nav_zip = (uint32_t)zi;
+            }
+            if (is_ncx && zi >= 0 && toc_ncx_zip == BK_BAD_U32) {
+                toc_ncx_zip = (uint32_t)zi;
+            }
+            if (ia == 1 && w->id[0]) {
+                /* 即使 ZIP 中不存在也登记，spine 引用时再报格式错误。 */
+                (void)bk_manifest_add(&map, w->id,
+                                      zi >= 0 ? (uint32_t)zi : BK_BAD_U32,
+                                      text_ok, is_nav, is_ncx);
+            }
+        }
+    }
+    if (err == BOOK_OK && w->toc_id[0]) {
+        uint32_t ri = 0;
+        if (bk_manifest_find(&map, w->toc_id, &ri) && ri < map.count) {
+            const bk_manifest_rec_t *rec = &map.recs[ri];
+            if (rec->is_ncx && rec->zip_index >= 0) {
+                toc_ncx_zip = (uint32_t)rec->zip_index;
+            }
+        }
+    }
+
+    uint32_t chapter_count = 0;
+    if (err == BOOK_OK) {
+        bool in_spine = false;
+        const char *p = doc;
+        bk_tok_t tok;
+        int r;
+        while ((r = bk_xml_next(&p, end, &tok)) != 0) {
+            if (r < 0) {
                 err = BOOK_ERR_FORMAT;
                 break;
             }
-            if ((m == 1 && media[0] && !bk_media_is_xhtml(media)) ||
-                (m == 0 && !bk_has_text_suffix(href))) {
+            if (tok.kind != BK_TOK_START && tok.kind != BK_TOK_END) {
+                continue;
+            }
+            const char *local = NULL;
+            size_t local_len = 0;
+            bk_local_name(tok.name, tok.name_len, &local, &local_len);
+            bool start = tok.kind == BK_TOK_START;
+            if (bk_name_is(local, local_len, "spine")) {
+                in_spine = start && !tok.self_closing;
+                continue;
+            }
+            if (!in_spine || !start || !bk_name_is(local, local_len, "itemref")) {
+                continue;
+            }
+            int l = bk_xml_attr(tok.attrs, tok.attrs_len, "linear", w->linear,
+                                sizeof(w->linear));
+            if (l < 0) {
+                err = BOOK_ERR_FORMAT;
+                break;
+            }
+            if (l == 1 && bk_ci_equal(w->linear, "no")) {
+                continue;
+            }
+            int a = bk_xml_attr(tok.attrs, tok.attrs_len, "idref", w->idref,
+                                sizeof(w->idref));
+            if (a != 1 || !w->idref[0]) {
+                err = BOOK_ERR_FORMAT;
+                break;
+            }
+            uint32_t ri = 0;
+            if (!bk_manifest_find(&map, w->idref, &ri) || ri >= map.count) {
+                err = BOOK_ERR_FORMAT;
+                break;
+            }
+            const bk_manifest_rec_t *rec = &map.recs[ri];
+            if (rec->zip_index < 0) {
+                err = BOOK_ERR_FORMAT;
+                break;
+            }
+            if (!rec->text_ok) {
                 err = BOOK_ERR_UNSUPPORTED;
                 break;
             }
-            char path[BOOK_PATH_MAX];
-            err = bk_resolve_path(base, href, true, path, sizeof(path));
-            if (err != BOOK_OK) {
+            if (chapter_count >= spine_count || chapter_count >= BOOK_MAX_CHAPTERS) {
+                err = BOOK_ERR_TOO_MANY;
                 break;
             }
-            if (!bk_zip_find(book, path)) {
-                err = BOOK_ERR_FORMAT;
-                break;
-            }
-            for (int i = 0; i < count; i++) {
-                if (strcmp(id, ids + (size_t)i * BK_ID_MAX) != 0) {
-                    continue;
-                }
-                char *slot = chapters[i];
-                if (!slot[0]) {
-                    memcpy(slot, path, strlen(path) + 1);
-                    filled++;
-                }
-            }
-        }
-        if (err == BOOK_OK && filled != count) {
-            err = BOOK_ERR_FORMAT;
+            bk_chapter_t *ch = &chapters[chapter_count++];
+            ch->zip_index = (uint32_t)rec->zip_index;
+            ch->label_off = BK_BAD_U32;
+            ch->label_len = 0;
+            ch->reserved = 0;
         }
     }
-    bk_free(ids);
+    if (err == BOOK_OK && !chapter_count) {
+        err = BOOK_ERR_NO_CHAPTERS;
+    }
+    bk_manifest_map_free(&map);
+    if (err == BOOK_OK) {
+        book->chapters = chapters;
+        book->chapter_count = chapter_count;
+        chapters = NULL;
+        toc_out->valid = true;
+        if (toc_nav_zip != BK_BAD_U32) {
+            toc_out->is_nav = true;
+            toc_out->zip_index = toc_nav_zip;
+        } else if (toc_ncx_zip != BK_BAD_U32) {
+            toc_out->is_nav = false;
+            toc_out->zip_index = toc_ncx_zip;
+        } else {
+            toc_out->valid = false;
+        }
+    }
+    bk_free(chapters);
+
+done:
+    bk_free(w);
     bk_free(data);
-    if (err != BOOK_OK) {
-        bk_free(chapters);
-        return err;
+    return err;
+}
+
+/* ---------------- 目录（nav / NCX） ---------------- */
+
+typedef struct {
+    char base[BK_PATH_MAX];
+    char href[BK_PATH_MAX];
+    char resolved[BK_PATH_MAX];
+    char scratch[BK_PATH_MAX];
+    char label[BK_LABEL_MAX + 1];
+    char nav_type[256];
+} bk_toc_work_t;
+
+static void bk_toc_apply(book_t *book, const int32_t *zip_to_chapter, bk_toc_work_t *w,
+                         size_t label_len)
+{
+    if (!label_len || label_len > BK_LABEL_MAX ||
+        !bk_utf8_valid(w->label, label_len, true)) {
+        return;
     }
-    book->chapters = chapters;
-    book->chapter_count = count;
-    return BOOK_OK;
+    if (bk_resolve_path(w->base, w->href, true, w->resolved, BK_PATH_MAX,
+                        w->scratch, BK_PATH_MAX) != BOOK_OK) {
+        return;
+    }
+    uint32_t zi = 0;
+    if (!bk_zip_lookup(book, w->resolved, &zi) || zi >= book->entry_count) {
+        return;
+    }
+    int32_t ci = zip_to_chapter[zi];
+    if (ci < 0 || (uint32_t)ci >= book->chapter_count) {
+        return;
+    }
+    bk_chapter_t *ch = &book->chapters[ci];
+    if (ch->label_len) {
+        return;
+    }
+    uint32_t off = 0;
+    if (!bk_pool_add(&book->pool, w->label, label_len, &off)) {
+        return;
+    }
+    ch->label_off = off;
+    ch->label_len = (uint16_t)label_len;
+}
+
+static bool bk_nav_is_toc(const bk_tok_t *tok, bk_toc_work_t *w)
+{
+    int a = bk_xml_attr2(tok->attrs, tok->attrs_len, "epub:type", "type",
+                         w->nav_type, sizeof(w->nav_type));
+    return a == 1 && bk_props_has_token(w->nav_type, "toc");
+}
+
+static void bk_parse_nav(book_t *book, const char *doc, const char *end,
+                         bk_toc_work_t *w, const int32_t *zip_to_chapter)
+{
+    bool toc_found = false;
+    {
+        const char *p = doc;
+        bk_tok_t tok;
+        int r;
+        while ((r = bk_xml_next(&p, end, &tok)) != 0) {
+            if (r < 0) {
+                return;
+            }
+            if (tok.kind != BK_TOK_START) {
+                continue;
+            }
+            const char *local = NULL;
+            size_t local_len = 0;
+            bk_local_name(tok.name, tok.name_len, &local, &local_len);
+            if (bk_name_is(local, local_len, "nav") && bk_nav_is_toc(&tok, w)) {
+                toc_found = true;
+                break;
+            }
+        }
+    }
+    int nav_depth = 0;
+    int target_depth = 0;
+    bool target_chosen = false;
+    bool in_target = false;
+    bool in_anchor = false;
+    bk_text_t text;
+    bk_text_init(&text, w->label, BK_LABEL_MAX);
+    const char *p = doc;
+    bk_tok_t tok;
+    int r;
+    while ((r = bk_xml_next(&p, end, &tok)) != 0) {
+        if (r < 0) {
+            break;
+        }
+        const char *local = NULL;
+        size_t local_len = 0;
+        if (tok.kind == BK_TOK_START || tok.kind == BK_TOK_END) {
+            bk_local_name(tok.name, tok.name_len, &local, &local_len);
+            bool start = tok.kind == BK_TOK_START;
+            if (bk_name_is(local, local_len, "nav")) {
+                if (start && !tok.self_closing) {
+                    nav_depth++;
+                    if (!target_chosen) {
+                        bool pick = !toc_found || bk_nav_is_toc(&tok, w);
+                        if (pick) {
+                            target_chosen = true;
+                            in_target = true;
+                            target_depth = nav_depth;
+                        }
+                    }
+                } else if (!start) {
+                    if (in_target && nav_depth == target_depth) {
+                        in_target = false;
+                    }
+                    if (nav_depth > 0) {
+                        nav_depth--;
+                    }
+                }
+                continue;
+            }
+            if (!in_target) {
+                continue;
+            }
+            if (bk_name_is(local, local_len, "a")) {
+                if (start) {
+                    if (in_anchor) {
+                        bool ok = bk_text_finish(&text);
+                        if (ok) {
+                            bk_toc_apply(book, zip_to_chapter, w, text.len);
+                        }
+                        in_anchor = false;
+                    }
+                    if (!tok.self_closing) {
+                        int h = bk_xml_attr(tok.attrs, tok.attrs_len, "href", w->href,
+                                            sizeof(w->href));
+                        if (h == 1 && w->href[0]) {
+                            bk_text_init(&text, w->label, BK_LABEL_MAX);
+                            in_anchor = true;
+                        }
+                    }
+                } else if (in_anchor) {
+                    bool ok = bk_text_finish(&text);
+                    if (ok) {
+                        bk_toc_apply(book, zip_to_chapter, w, text.len);
+                    }
+                    in_anchor = false;
+                }
+            }
+        } else if (in_target && in_anchor) {
+            bk_append_plain(&text, tok.ptr, tok.len, tok.kind == BK_TOK_TEXT);
+        }
+    }
+    if (in_anchor) {
+        bool ok = bk_text_finish(&text);
+        if (ok) {
+            bk_toc_apply(book, zip_to_chapter, w, text.len);
+        }
+    }
+}
+
+static void bk_parse_ncx(book_t *book, const char *doc, const char *end,
+                         bk_toc_work_t *w, const int32_t *zip_to_chapter)
+{
+    bool in_text = false;
+    bool label_ready = false;
+    int navpoint_depth = 0;
+    bk_text_t text;
+    bk_text_init(&text, w->label, BK_LABEL_MAX);
+    const char *p = doc;
+    bk_tok_t tok;
+    int r;
+    while ((r = bk_xml_next(&p, end, &tok)) != 0) {
+        if (r < 0) {
+            break;
+        }
+        if (tok.kind == BK_TOK_START || tok.kind == BK_TOK_END) {
+            const char *local = NULL;
+            size_t local_len = 0;
+            bk_local_name(tok.name, tok.name_len, &local, &local_len);
+            bool start = tok.kind == BK_TOK_START;
+            if (bk_name_is(local, local_len, "navpoint")) {
+                if (start) {
+                    if (!tok.self_closing) {
+                        navpoint_depth++;
+                    }
+                    in_text = false;
+                    label_ready = false;
+                } else {
+                    if (navpoint_depth > 0) {
+                        navpoint_depth--;
+                    }
+                    label_ready = false;
+                    in_text = false;
+                }
+            } else if (navpoint_depth > 0 && bk_name_is(local, local_len, "text")) {
+                if (start) {
+                    bk_text_init(&text, w->label, BK_LABEL_MAX);
+                    in_text = true;
+                    label_ready = false;
+                } else if (in_text) {
+                    in_text = false;
+                    label_ready = bk_text_finish(&text);
+                }
+            } else if (navpoint_depth > 0 && bk_name_is(local, local_len, "content") &&
+                       start) {
+                if (label_ready) {
+                    int s = bk_xml_attr(tok.attrs, tok.attrs_len, "src", w->href,
+                                        sizeof(w->href));
+                    if (s == 1 && w->href[0]) {
+                        bk_toc_apply(book, zip_to_chapter, w, text.len);
+                    }
+                    label_ready = false;
+                }
+            }
+        } else if (in_text && navpoint_depth > 0) {
+            bk_append_plain(&text, tok.ptr, tok.len, tok.kind == BK_TOK_TEXT);
+        }
+    }
+}
+
+static bool bk_parse_toc(book_t *book, const bk_toc_info_t *toc,
+                         const int32_t *zip_to_chapter)
+{
+    if (!book || !toc || !toc->valid || toc->zip_index >= book->entry_count) {
+        return false;
+    }
+    uint8_t *data_u8 = NULL;
+    size_t len = 0;
+    if (bk_zip_read_full(book, &book->entries[toc->zip_index], BOOK_MAX_META_BYTES,
+                         &data_u8, &len) != BOOK_OK) {
+        return false;
+    }
+    char *data = (char *)data_u8;
+    if (memchr(data, 0, len) || !bk_utf8_valid(data, len, true)) {
+        bk_free(data);
+        return false;
+    }
+    const char *doc = bk_skip_bom(data, &len);
+    const char *end = doc + len;
+    bk_toc_work_t *w = bk_alloc(sizeof(*w));
+    if (!w) {
+        bk_free(data);
+        return false;
+    }
+    memset(w, 0, sizeof(*w));
+    const char *toc_name = bk_zip_name(book, toc->zip_index, NULL);
+    if (toc_name) {
+        bk_dirname(toc_name, w->base, sizeof(w->base));
+    }
+    if (toc->is_nav) {
+        bk_parse_nav(book, doc, end, w, zip_to_chapter);
+    } else {
+        bk_parse_ncx(book, doc, end, w, zip_to_chapter);
+    }
+    bk_free(w);
+    bk_free(data);
+    return true;
+}
+
+/* ---------------- 标题 ---------------- */
+
+static bool bk_copy_utf8_label(char *out, size_t cap, const char *s, size_t len)
+{
+    if (!out || !cap || !s || !len) {
+        return false;
+    }
+    if (len >= cap) {
+        len = cap - 1;
+        while (len > 0 && ((unsigned char)s[len] & 0xC0u) == 0x80u) {
+            len--;
+        }
+    }
+    if (!len) {
+        out[0] = 0;
+        return false;
+    }
+    memcpy(out, s, len);
+    out[len] = 0;
+    return true;
+}
+
+static bool bk_file_label_copy(const char *name, size_t name_len, char *out, size_t cap)
+{
+    if (!name || !out || !cap) {
+        return false;
+    }
+    out[0] = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < name_len; i++) {
+        if (name[i] == '/') {
+            start = i + 1;
+        }
+    }
+    size_t end = name_len;
+    size_t dot = 0;
+    for (size_t i = name_len; i > start; i--) {
+        if (name[i - 1] == '.') {
+            dot = i - 1;
+            break;
+        }
+    }
+    if (dot > start) {
+        end = dot;
+    }
+    if (end <= start || !bk_utf8_valid(name + start, end - start, true)) {
+        return false;
+    }
+    return bk_copy_utf8_label(out, cap, name + start, end - start);
+}
+
+static bool bk_extract_xhtml_title(const char *doc, const char *end, char *out, size_t cap)
+{
+    char *label = bk_alloc(BK_LABEL_MAX + 1);
+    if (!label) {
+        return false;
+    }
+    static const char *const meta_skip[] = {"script", "style", "svg", "noscript", NULL};
+    bk_text_t text;
+    bk_text_init(&text, label, BK_LABEL_MAX);
+    bool in_head = false;
+    bool in_title = false;
+    bool in_heading = false;
+    bool found = false;
+    int skip_depth = 0;
+    const char *p = doc;
+    bk_tok_t tok;
+    int r;
+    while ((r = bk_xml_next(&p, end, &tok)) != 0) {
+        if (r < 0) {
+            break;
+        }
+        if (tok.kind == BK_TOK_START || tok.kind == BK_TOK_END) {
+            const char *local = NULL;
+            size_t local_len = 0;
+            bk_local_name(tok.name, tok.name_len, &local, &local_len);
+            bool start = tok.kind == BK_TOK_START;
+            if (bk_tag_in(local, local_len, meta_skip)) {
+                if (start && !tok.self_closing) {
+                    skip_depth++;
+                } else if (!start && skip_depth > 0) {
+                    skip_depth--;
+                }
+                continue;
+            }
+            if (skip_depth > 0) {
+                continue;
+            }
+            if (bk_name_is(local, local_len, "head")) {
+                in_head = start && !tok.self_closing;
+                continue;
+            }
+            if (bk_name_is(local, local_len, "title")) {
+                if (start) {
+                    if (!tok.self_closing && !in_title) {
+                        bk_text_init(&text, label, BK_LABEL_MAX);
+                        in_title = true;
+                    }
+                } else if (in_title) {
+                    in_title = false;
+                    if (bk_text_finish(&text)) {
+                        found = bk_copy_utf8_label(out, cap, label, text.len);
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (bk_name_is(local, local_len, "h1") ||
+                bk_name_is(local, local_len, "h2") ||
+                bk_name_is(local, local_len, "h3")) {
+                if (start) {
+                    if (!tok.self_closing && !in_heading && !in_title && !in_head) {
+                        bk_text_init(&text, label, BK_LABEL_MAX);
+                        in_heading = true;
+                    }
+                } else if (in_heading) {
+                    in_heading = false;
+                    if (bk_text_finish(&text)) {
+                        found = bk_copy_utf8_label(out, cap, label, text.len);
+                        break;
+                    }
+                }
+                continue;
+            }
+        } else if (skip_depth == 0 && (in_title || in_heading)) {
+            bk_append_plain(&text, tok.ptr, tok.len, tok.kind == BK_TOK_TEXT);
+        }
+    }
+    bk_free(label);
+    return found;
+}
+
+static bool bk_chapter_title_extract(book_t *book, uint32_t zi, char *out, size_t cap)
+{
+    if (!book || zi >= book->entry_count) {
+        return false;
+    }
+    uint8_t *prefix = NULL;
+    size_t plen = 0;
+    if (bk_zip_read_prefix(book, &book->entries[zi], BK_LABEL_PREFIX_MAX,
+                           &prefix, &plen) != BOOK_OK) {
+        return false;
+    }
+    const char *doc = (const char *)prefix;
+    size_t use = plen;
+    doc = bk_skip_bom(doc, &use);
+    bool ok = bk_extract_xhtml_title(doc, doc + use, out, cap);
+    bk_free(prefix);
+    return ok;
 }
 
 /* ---------------- 打开与读取 ---------------- */
@@ -1715,21 +2811,45 @@ static book_err_t bk_open_epub(const char *path, book_t **out)
         return BOOK_ERR_NO_MEM;
     }
     memset(book, 0, sizeof(*book));
+    bk_pool_init(&book->pool);
     book->fp = fp;
     book->file_size = (uint32_t)fsize;
     snprintf(book->path, sizeof(book->path), "%s", path);
     err = bk_zip_load(book);
     if (err == BOOK_OK &&
-        (bk_zip_find(book, "META-INF/encryption.xml") ||
-         bk_zip_find(book, "META-INF/rights.xml"))) {
+        (bk_zip_lookup(book, "META-INF/encryption.xml", NULL) ||
+         bk_zip_lookup(book, "META-INF/rights.xml", NULL))) {
         err = BOOK_ERR_ENCRYPTED;
     }
-    char opf[BOOK_PATH_MAX];
+    uint32_t opf_index = 0;
     if (err == BOOK_OK) {
-        err = bk_parse_container(book, opf, sizeof(opf));
+        err = bk_parse_container(book, &opf_index);
     }
+    bk_toc_info_t toc;
+    memset(&toc, 0, sizeof(toc));
     if (err == BOOK_OK) {
-        err = bk_parse_opf(book, opf);
+        err = bk_parse_opf(book, opf_index, &toc);
+    }
+    if (err == BOOK_OK && toc.valid) {
+        int32_t *zip_to_chapter = bk_alloc((size_t)book->entry_count * sizeof(int32_t));
+        if (zip_to_chapter) {
+            for (uint32_t i = 0; i < book->entry_count; i++) {
+                zip_to_chapter[i] = -1;
+            }
+            for (uint32_t i = 0; i < book->chapter_count; i++) {
+                uint32_t zi = book->chapters[i].zip_index;
+                if (zi < book->entry_count && zip_to_chapter[zi] < 0) {
+                    zip_to_chapter[zi] = (int32_t)i;
+                }
+            }
+            (void)bk_parse_toc(book, &toc, zip_to_chapter);
+            bk_free(zip_to_chapter);
+        }
+    }
+    if (book->zip_hash) {
+        bk_free(book->zip_hash);
+        book->zip_hash = NULL;
+        book->zip_hash_size = 0;
     }
     if (err != BOOK_OK) {
         book_close(book);
@@ -1770,18 +2890,55 @@ void book_close(book_t *book)
         fclose(book->fp);
     }
     bk_free(book->entries);
+    bk_free(book->zip_hash);
     bk_free(book->chapters);
+    bk_pool_free(&book->pool);
     bk_free(book);
 }
 
 int book_chapter_count(const book_t *book)
 {
-    return book ? book->chapter_count : 0;
+    return book ? (int)book->chapter_count : 0;
 }
 
 void book_text_free(char *text)
 {
     bk_free(text);
+}
+
+bool book_chapter_label(const book_t *book, int index, char *out, size_t cap)
+{
+    if (!out || !cap) {
+        return false;
+    }
+    out[0] = 0;
+    if (!book || index < 0) {
+        return false;
+    }
+    if (book->is_txt) {
+        if (index != 0) {
+            return false;
+        }
+        return bk_file_label_copy(book->path, strlen(book->path), out, cap);
+    }
+    if ((uint32_t)index >= book->chapter_count) {
+        return false;
+    }
+    bk_chapter_t *ch = &book->chapters[index];
+    if (ch->label_len) {
+        const char *label = bk_pool_ptr(&book->pool, ch->label_off);
+        return label && bk_copy_utf8_label(out, cap, label, ch->label_len);
+    }
+    book_t *mutable_book = (book_t *)book;
+    if (bk_chapter_title_extract(mutable_book, ch->zip_index, out, cap)) {
+        return true;
+    }
+    out[0] = 0;
+    const char *name = bk_zip_name(book, ch->zip_index, NULL);
+    if (!name) {
+        return false;
+    }
+    return bk_file_label_copy(name, book->entries[ch->zip_index].name_len, out, cap);
 }
 
 static book_err_t bk_read_txt(const book_t *book, char **out, size_t *out_len)
@@ -1840,22 +2997,28 @@ static book_err_t bk_read_txt(const book_t *book, char **out, size_t *out_len)
 
 book_err_t book_read_chapter(book_t *book, int index, char **text, size_t *len)
 {
-    if (!book || !text || !len || index < 0 || index >= book->chapter_count) {
+    if (!book || !text || !len || index < 0) {
         return BOOK_ERR_ARG;
     }
     *text = NULL;
     *len = 0;
     if (book->is_txt) {
+        if (index != 0) {
+            return BOOK_ERR_ARG;
+        }
         return bk_read_txt(book, text, len);
     }
-    const char *name = book->chapters[index];
-    bk_zip_entry_t *e = bk_zip_find(book, name);
-    if (!e) {
+    if ((uint32_t)index >= book->chapter_count) {
+        return BOOK_ERR_ARG;
+    }
+    uint32_t zi = book->chapters[index].zip_index;
+    if (zi >= book->entry_count) {
         return BOOK_ERR_FORMAT;
     }
     uint8_t *raw = NULL;
     size_t raw_len = 0;
-    book_err_t err = bk_zip_read(book, e, BOOK_MAX_CHAPTER_BYTES, &raw, &raw_len);
+    book_err_t err = bk_zip_read_full(book, &book->entries[zi], BOOK_MAX_CHAPTER_BYTES,
+                                      &raw, &raw_len);
     if (err != BOOK_OK) {
         return err;
     }
@@ -1935,10 +3098,6 @@ static void bk_scan_dir(const char *dir, int depth, bool root_level, book_shelf_
             if (!bk_txt_file_utf8(full)) {
                 continue;
             }
-        }
-        if ((size_t)n >= BOOK_PATH_MAX) {
-            out->incomplete = true;
-            continue;
         }
         memcpy(out->paths[out->count], full, (size_t)n + 1);
         out->count++;

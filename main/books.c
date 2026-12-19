@@ -25,6 +25,18 @@
 static const char *TAG = "books";
 
 LV_FONT_DECLARE(cjk_font_24);
+static bool s_large_font;
+static uint32_t s_anchor;
+// Page numbers use only 12 bits. Old bookmarks default to 24 px.
+#define LARGE_PAGE_FLAG 0x8000u
+#define BOOKS_CMD_TOC 4
+#define TOC_ROWS 5
+#define TITLE_BYTES 128
+static lv_obj_t *toc, *toc_range, *toc_rows[TOC_ROWS], *font_btn;
+static int toc_first, toc_number;
+static void toc_show(lv_event_t *e);
+static void toc_build(void);
+static void font_change(lv_event_t *e);
 
 #define BOOKS_ROOT "/sdcard"
 #define BOOKS_PROGRESS_FILE "/sdcard/config/books_progress.txt"
@@ -33,6 +45,8 @@ LV_FONT_DECLARE(cjk_font_24);
 #define BOOKS_BODY_W 420
 #define BOOKS_BODY_H 320
 #define BOOKS_BODY_LINE_SPACE 2
+#define BOOKS_LARGE_ZOOM 341
+#define BOOKS_ZOOM_NONE 256
 #define BOOKS_PAGE_STEP 8
 #define BOOKS_QUEUE_LEN 4
 #define BOOKS_WORKER_STACK 10240
@@ -227,6 +241,14 @@ static void books_worker(void *arg)
                 }
             } else if (opened) {
                 book_close(opened);
+            }
+        } else if (cmd.type == BOOKS_CMD_TOC) {
+            r.chapter_index = cmd.chapter;
+            r.text = books_alloc(TOC_ROWS * TITLE_BYTES);
+            if (r.text) {
+                memset(r.text, 0, TOC_ROWS * TITLE_BYTES);
+                for (int i = 0; book && i < TOC_ROWS && cmd.chapter+i < book_chapter_count(book); ++i)
+                    book_chapter_label(book, cmd.chapter+i, r.text+i*TITLE_BYTES, TITLE_BYTES);
             }
         } else if (cmd.type == BOOKS_CMD_CHAPTER) {
             if (!book) {
@@ -478,10 +500,16 @@ static bool books_ui_build(void)
                                BOOKS_BODY_H, C_TEXT);
     lv_label_set_long_mode(s_page_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_page_label, BOOKS_BODY_LINE_SPACE, 0);
+    lv_obj_set_style_transform_pivot_x(s_page_label, 0, 0);
+    lv_obj_set_style_transform_pivot_y(s_page_label, 0, 0);
+    lv_obj_set_style_transform_zoom(s_page_label, BOOKS_ZOOM_NONE, 0);
     s_page_info = books_label(s_reader_view, "", &cjk_font_24, 20, 380, 420, 28, C_MUTED);
     lv_obj_set_style_text_align(s_page_info, LV_TEXT_ALIGN_CENTER, 0);
-    s_prev_btn = books_button(s_reader_view, "上一页", 64, 412, 156, 40, books_prev_cb, NULL);
-    s_next_btn = books_button(s_reader_view, "下一页", 240, 412, 156, 40, books_next_cb, NULL);
+    s_prev_btn = books_button(s_reader_view, "上一页", 12, 410, 110, 44, books_prev_cb, NULL);
+    books_button(s_reader_view, "目录", 130, 410, 96, 44, toc_show, NULL);
+    font_btn = books_button(s_reader_view, "字号+", 234, 410, 96, 44, font_change, NULL);
+    s_next_btn = books_button(s_reader_view, "下一页", 338, 410, 110, 44, books_next_cb, NULL);
+    toc_build();
 
     s_error_layer = lv_obj_create(s_page);
     lv_obj_remove_style_all(s_error_layer);
@@ -596,7 +624,7 @@ static void books_progress_commit(void)
         return;
     }
     book_progress_update(s_progress, s_current_path, (unsigned)s_chapter_idx,
-                         (unsigned)s_page_idx);
+                         (unsigned)s_page_idx | (s_large_font ? LARGE_PAGE_FLAG : 0));
     s_progress_dirty = true;
     s_progress_dirty_at = lv_tick_get();
 }
@@ -700,6 +728,8 @@ static void books_shelf_refresh_rows(void)
 
 static void books_clear_chapter_state(void)
 {
+    s_anchor = 0;
+    lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
     if (s_chapter_text) {
         book_text_free(s_chapter_text);
         s_chapter_text = NULL;
@@ -733,9 +763,26 @@ static void books_set_page_message(const char *text)
 
 /* ---------------- 分页和渲染 ---------------- */
 
+static lv_coord_t books_body_width(void)
+{
+    return s_large_font ? (lv_coord_t)((BOOKS_BODY_W * BOOKS_ZOOM_NONE) / BOOKS_LARGE_ZOOM)
+                        : BOOKS_BODY_W;
+}
+
+static lv_coord_t books_body_height(void)
+{
+    return s_large_font ? (lv_coord_t)((BOOKS_BODY_H * BOOKS_ZOOM_NONE) / BOOKS_LARGE_ZOOM)
+                        : BOOKS_BODY_H;
+}
+
+static lv_coord_t books_line_space(void)
+{
+    return s_large_font ? 1 : BOOKS_BODY_LINE_SPACE;
+}
+
 static int books_max_lines(void)
 {
-    int lines = BOOKS_BODY_H / (cjk_font_24.line_height + BOOKS_BODY_LINE_SPACE);
+    int lines = books_body_height() / (cjk_font_24.line_height + books_line_space());
     return lines > 0 ? lines : 1;
 }
 
@@ -762,7 +809,7 @@ static void books_render_page(void)
     size_t out = 0;
     while (*lp && lines < limit) {
         lv_coord_t width = 0;
-        uint32_t n = _lv_txt_get_next_line(lp, &cjk_font_24, 0, BOOKS_BODY_W,
+        uint32_t n = _lv_txt_get_next_line(lp, &cjk_font_24, 0, books_body_width(),
                                            &width, LV_TEXT_FLAG_NONE);
         if (!n) {
             break;
@@ -829,7 +876,12 @@ static void books_finish_pagination(void)
         books_error_show("章节排版失败", BOOK_ERR_FORMAT);
         return;
     }
-    if (s_pending_target_page < 0 || s_pending_target_page >= s_page_count) {
+    if (s_anchor) {
+        s_page_idx = 0;
+        while (s_page_idx+1 < s_page_count && s_page_offsets[s_page_idx+1] <= s_anchor)
+            ++s_page_idx;
+        s_anchor = 0;
+    } else if (s_pending_target_page < 0 || s_pending_target_page >= s_page_count) {
         s_page_idx = s_page_count - 1;
     } else {
         s_page_idx = s_pending_target_page;
@@ -890,7 +942,7 @@ static void books_paginate_step(void)
         int lines = 0;
         while (*lp && lines < limit) {
             lv_coord_t width = 0;
-            uint32_t n = _lv_txt_get_next_line(lp, &cjk_font_24, 0, BOOKS_BODY_W,
+            uint32_t n = _lv_txt_get_next_line(lp, &cjk_font_24, 0, books_body_width(),
                                                &width, LV_TEXT_FLAG_NONE);
             if (!n) {
                 break;
@@ -917,6 +969,16 @@ static void books_paginate_step(void)
 
 static void books_handle_result(books_result_t *r)
 {
+    if (r->type == BOOKS_CMD_TOC) {
+        if (r->text && toc_first == r->chapter_index) {
+            for (int i = 0; i < TOC_ROWS && toc_first+i < s_chapter_count; ++i) {
+                char *name = r->text+i*TITLE_BYTES;
+                if (*name) lv_label_set_text_fmt(lv_obj_get_child(toc_rows[i], 0),
+                                                "%d   %s", toc_first+i+1, name);
+            }
+        }
+        return;
+    }
     if (r->type == BOOKS_CMD_SCAN) {
         s_busy = false;
         if (r->err == BOOK_OK && r->shelf) {
@@ -1021,6 +1083,115 @@ static void books_start_chapter(int chapter, int target_page)
     }
 }
 
+static void books_set_font(bool large)
+{
+    s_large_font = large;
+    s_lines_per_page = books_max_lines();
+    lv_obj_set_style_text_font(s_page_label, &cjk_font_24, 0);
+    lv_obj_set_style_text_line_space(s_page_label, books_line_space(), 0);
+    lv_obj_set_style_transform_pivot_x(s_page_label, 0, 0);
+    lv_obj_set_style_transform_pivot_y(s_page_label, 0, 0);
+    lv_obj_set_size(s_page_label, books_body_width(), books_body_height());
+    lv_obj_set_style_transform_zoom(s_page_label,
+                                    large ? BOOKS_LARGE_ZOOM : BOOKS_ZOOM_NONE, 0);
+    books_set_label(lv_obj_get_child(font_btn, 0), large ? "字号-" : "字号+");
+}
+
+static void font_change(lv_event_t *e)
+{
+    (void)e;
+    if (s_busy || s_paginating || !s_page_count) return;
+    s_anchor = s_page_offsets[s_page_idx];
+    books_set_font(!s_large_font);
+    books_begin_pagination(0);
+}
+
+static void toc_refresh(int first)
+{
+    toc_first = first;
+    toc_number = 0;
+    int end = first + TOC_ROWS;
+    if (end > s_chapter_count) end = s_chapter_count;
+    lv_label_set_text_fmt(toc_range, "目录  %d-%d / %d", first+1, end, s_chapter_count);
+    for (int i = 0; i < TOC_ROWS; ++i) {
+        lv_obj_t *row = toc_rows[i];
+        if (first+i >= end) {
+            lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_bg_color(row, first+i == s_chapter_idx ? C_ACCENT : C_CARD, 0);
+        lv_label_set_text_fmt(lv_obj_get_child(row, 0), "第 %d 章", first+i+1);
+    }
+    books_send_cmd(BOOKS_CMD_TOC, NULL, first);
+}
+
+static void toc_show(lv_event_t *e)
+{
+    (void)e;
+    if (s_busy || s_paginating || !s_page_count || s_chapter_count < 1) return;
+    toc_refresh(s_chapter_idx / TOC_ROWS * TOC_ROWS);
+    lv_obj_clear_flag(toc, LV_OBJ_FLAG_HIDDEN);
+}
+
+enum { TOC_BACK = 10, TOC_PREV, TOC_NEXT, TOC_CLEAR, TOC_GO, TOC_ROW };
+static void toc_press(lv_event_t *e)
+{
+    int key = (intptr_t)lv_event_get_user_data(e);
+    if (key < 10) {
+        int n = toc_number * 10 + key;
+        if (n > s_chapter_count) {
+            toc_number = 0;
+            lv_label_set_text_fmt(toc_range, "请输入 1-%d", s_chapter_count);
+        } else {
+            toc_number = n;
+            lv_label_set_text_fmt(toc_range, "跳到第 %d 章", n);
+        }
+    } else if (key == TOC_BACK) {
+        lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
+    } else if (key == TOC_PREV || key == TOC_NEXT || key == TOC_CLEAR) {
+        int start = toc_first;
+        if (key == TOC_PREV && start >= TOC_ROWS) start -= TOC_ROWS;
+        if (key == TOC_NEXT && start+TOC_ROWS < s_chapter_count) start += TOC_ROWS;
+        toc_refresh(start);
+    } else {
+        int chapter = key == TOC_GO ? toc_number-1 : toc_first+key-TOC_ROW;
+        if (chapter < 0 || chapter >= s_chapter_count) return;
+        lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
+        books_start_chapter(chapter, 0);
+    }
+}
+
+static void toc_build(void)
+{
+    toc = lv_obj_create(s_reader_view);
+    lv_obj_remove_style_all(toc);
+    lv_obj_set_size(toc, 460, 460);
+    lv_obj_set_style_bg_color(toc, C_BG, 0);
+    lv_obj_set_style_bg_opa(toc, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(toc, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
+    toc_range = books_label(toc, "", &cjk_font_24, 16, 12, 340, 36, C_TEXT);
+    books_button(toc, "返回", 360, 6, 88, 42, toc_press, (void *)TOC_BACK);
+    for (int i = 0; i < TOC_ROWS; ++i) {
+        toc_rows[i] = books_button(toc, "", 12, 54+i*46, 436, 42, toc_press,
+                                   (void *)(intptr_t)(TOC_ROW+i));
+        lv_obj_t *label = lv_obj_get_child(toc_rows[i], 0);
+        lv_obj_set_width(label, 412);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+    }
+    for (int i = 0; i < 10; ++i) {
+        char number[] = {(char)('0'+(i+1)%10), 0};
+        books_button(toc, number, 12+(i%5)*88, 290+(i/5)*52, 84, 46,
+                     toc_press, (void *)(intptr_t)((i+1)%10));
+    }
+    books_button(toc, "上页", 12, 400, 104, 48, toc_press, (void *)TOC_PREV);
+    books_button(toc, "下页", 122, 400, 104, 48, toc_press, (void *)TOC_NEXT);
+    books_button(toc, "清空", 232, 400, 104, 48, toc_press, (void *)TOC_CLEAR);
+    lv_obj_t *go = books_button(toc, "跳转", 342, 400, 106, 48, toc_press, (void *)TOC_GO);
+    lv_obj_set_style_bg_color(go, C_ACCENT, 0);
+}
+
 static void books_begin_open(const char *path)
 {
     if (!path || !path[0]) {
@@ -1043,7 +1214,8 @@ static void books_begin_open(const char *path)
         const book_progress_entry_t *e = book_progress_find(s_progress, path);
         if (e) {
             chapter = e->chapter;
-            page = e->page;
+            page = e->page & ~LARGE_PAGE_FLAG;
+            books_set_font((e->page & LARGE_PAGE_FLAG) != 0);
         }
     }
     s_pending_target_page = page;

@@ -14,10 +14,10 @@ extern "C" {
 
 #define BOOK_PATH_MAX            320
 #define BOOK_SHELF_MAX           64
-#define BOOK_MAX_CHAPTERS        128
+#define BOOK_MAX_CHAPTERS        16384
 #define BOOK_MAX_CHAPTER_BYTES   (1024u * 1024u)
 #define BOOK_MAX_TXT_BYTES       (1024u * 1024u)
-#define BOOK_MAX_META_BYTES      (512u * 1024u)
+#define BOOK_MAX_META_BYTES      (8u * 1024u * 1024u)
 #define BOOK_MAX_ARCHIVE_BYTES   (512u * 1024u * 1024u)
 #define BOOK_PROGRESS_MAX        32
 
@@ -68,6 +68,13 @@ int book_chapter_count(const book_t *book);
 /* 读取第 index 章并转换为纯文本。成功时调用方用 book_text_free() 释放。 */
 book_err_t book_read_chapter(book_t *book, int index, char **text, size_t *len);
 void book_text_free(char *text);
+
+/*
+ * 按需返回第 index 章的可读标题。优先导航/NCX 标题，没有导航标题时按需
+ * 提取当前章节的标题（不回退批量解压所有正文），最后回退到文件名。
+ * 成功返回 true 并把 UTF-8、NUL 结尾的标题写入 out。out_size 必须大于 0。
+ */
+bool book_chapter_label(const book_t *book, int index, char *out, size_t out_size);
 
 void book_progress_clear(book_progress_set_t *set);
 book_err_t book_progress_load(const char *file, book_progress_set_t *set);

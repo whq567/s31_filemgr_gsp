@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,11 +24,8 @@
 #define TEST_SBOOKS   TEST_SHELF "/Books"
 #define TEST_SSERIES  TEST_SHELF "/Books/Series"
 
-#define ZW_MAX 32
-#define ZW_NAME_MAX 160
-
 typedef struct {
-    char name[ZW_NAME_MAX];
+    char *name;
     uint16_t flags;
     uint16_t method;
     uint32_t crc;
@@ -38,9 +36,16 @@ typedef struct {
 
 typedef struct {
     FILE *fp;
-    zw_entry_t entries[ZW_MAX];
+    zw_entry_t *entries;
     int count;
+    int cap;
 } zw_t;
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} sb_t;
 
 typedef struct {
     const char *version;
@@ -138,6 +143,60 @@ static void copy_prefix(const char *src, const char *dst, size_t bytes)
     assert(fclose(out) == 0);
 }
 
+static void sb_init(sb_t *sb)
+{
+    memset(sb, 0, sizeof(*sb));
+}
+
+static void sb_free(sb_t *sb)
+{
+    free(sb->data);
+    memset(sb, 0, sizeof(*sb));
+}
+
+static void sb_reserve(sb_t *sb, size_t extra)
+{
+    if (sb->len + extra + 1 <= sb->cap) {
+        return;
+    }
+    size_t cap = sb->cap ? sb->cap : 256;
+    while (cap < sb->len + extra + 1) {
+        cap *= 2;
+    }
+    char *p = realloc(sb->data, cap);
+    assert(p);
+    sb->data = p;
+    sb->cap = cap;
+}
+
+static void sb_appendn(sb_t *sb, const char *data, size_t n)
+{
+    sb_reserve(sb, n);
+    memcpy(sb->data + sb->len, data, n);
+    sb->len += n;
+    sb->data[sb->len] = 0;
+}
+
+static void sb_append(sb_t *sb, const char *text)
+{
+    sb_appendn(sb, text, strlen(text));
+}
+
+static void sb_appendf(sb_t *sb, const char *fmt, ...)
+{
+    va_list ap;
+    va_list ap_copy;
+    va_start(ap, fmt);
+    va_copy(ap_copy, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    assert(need >= 0);
+    sb_reserve(sb, (size_t)need);
+    vsnprintf(sb->data + sb->len, (size_t)need + 1, fmt, ap_copy);
+    va_end(ap_copy);
+    sb->len += (size_t)need;
+}
+
 static bool zw_open(zw_t *zw, const char *path)
 {
     memset(zw, 0, sizeof(*zw));
@@ -179,12 +238,21 @@ static uint8_t *raw_deflate(const uint8_t *src, size_t len, size_t *out_len)
 static bool zw_add(zw_t *zw, const char *name, const void *data, size_t len,
                    uint16_t method, uint16_t flags)
 {
-    if (zw->count >= ZW_MAX) {
+    if (!zw || !zw->fp || !name) {
         return false;
     }
     size_t nlen = strlen(name);
-    if (!nlen || nlen >= ZW_NAME_MAX) {
+    if (!nlen || nlen > 0xFFFFu) {
         return false;
+    }
+    if (zw->count == zw->cap) {
+        int newcap = zw->cap ? zw->cap * 2 : 16;
+        zw_entry_t *grown = realloc(zw->entries, (size_t)newcap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        zw->entries = grown;
+        zw->cap = newcap;
     }
     uint32_t crc = (uint32_t)crc32(0L, (const Bytef *)data, (uInt)len);
     uint8_t *comp = NULL;
@@ -221,9 +289,14 @@ static bool zw_add(zw_t *zw, const char *name, const void *data, size_t len,
         return false;
     }
     free(comp);
+    char *name_copy = malloc(nlen + 1);
+    if (!name_copy) {
+        return false;
+    }
+    memcpy(name_copy, name, nlen + 1);
     zw_entry_t *e = &zw->entries[zw->count++];
     memset(e, 0, sizeof(*e));
-    memcpy(e->name, name, nlen + 1);
+    e->name = name_copy;
     e->flags = flags;
     e->method = method;
     e->crc = crc;
@@ -233,11 +306,47 @@ static bool zw_add(zw_t *zw, const char *name, const void *data, size_t len,
     return true;
 }
 
+static void zw_abort(zw_t *zw)
+{
+    if (!zw) {
+        return;
+    }
+    if (zw->fp) {
+        fclose(zw->fp);
+        zw->fp = NULL;
+    }
+    for (int i = 0; i < zw->count; i++) {
+        free(zw->entries[i].name);
+    }
+    free(zw->entries);
+    zw->entries = NULL;
+    zw->count = 0;
+    zw->cap = 0;
+}
+
+static void zw_release(zw_t *zw)
+{
+    if (!zw) {
+        return;
+    }
+    for (int i = 0; i < zw->count; i++) {
+        free(zw->entries[i].name);
+    }
+    free(zw->entries);
+    zw->entries = NULL;
+    zw->count = 0;
+    zw->cap = 0;
+}
+
 static bool zw_finish(zw_t *zw)
 {
+    if (!zw || !zw->fp || zw->count > 0xFFFF) {
+        zw_abort(zw);
+        return false;
+    }
     long cd_off = ftell(zw->fp);
     if (cd_off < 0) {
-        fclose(zw->fp);
+        zw_abort(zw);
         return false;
     }
     for (int i = 0; i < zw->count; i++) {
@@ -264,13 +373,13 @@ static bool zw_finish(zw_t *zw)
         put32(h + 42, e->offset);
         if (fwrite(h, 1, sizeof(h), zw->fp) != sizeof(h) ||
             fwrite(e->name, 1, nlen, zw->fp) != nlen) {
-            fclose(zw->fp);
+            zw_abort(zw);
             return false;
         }
     }
     long cd_end = ftell(zw->fp);
     if (cd_end < cd_off) {
-        fclose(zw->fp);
+        zw_abort(zw);
         return false;
     }
     uint32_t cd_size = (uint32_t)(cd_end - cd_off);
@@ -285,10 +394,13 @@ static bool zw_finish(zw_t *zw)
     put32(eocd + 16, (uint32_t)cd_off);
     put16(eocd + 20, 0);
     if (fwrite(eocd, 1, sizeof(eocd), zw->fp) != sizeof(eocd)) {
-        fclose(zw->fp);
+        zw_abort(zw);
         return false;
     }
-    return fclose(zw->fp) == 0;
+    bool ok = fclose(zw->fp) == 0;
+    zw->fp = NULL;
+    zw_release(zw);
+    return ok;
 }
 
 static bool build_epub(const char *path, const fixture_t *f)
@@ -402,10 +514,224 @@ static bool build_epub(const char *path, const fixture_t *f)
         ok = zw_add(&zw, "OEBPS/blob.bin", blob, sizeof(blob), 12, flags);
     }
     if (zw.fp) {
-        if (!zw_finish(&zw)) {
-            ok = false;
+        if (ok) {
+            ok = zw_finish(&zw);
+        } else {
+            zw_abort(&zw);
         }
     }
+    return ok;
+}
+
+#define BIG_CHAPTERS 6000
+#define BIG_NO_TOC_TITLE 3000
+#define BIG_NO_TITLE 4000
+
+static bool build_big_epub(const char *path, bool use_ncx)
+{
+    static const char container[] =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+        "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" "
+        "media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+    static const char css[] = ".x{color:red}";
+    sb_t opf;
+    sb_t toc;
+    sb_init(&opf);
+    sb_init(&toc);
+    sb_append(&opf,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"");
+    sb_append(&opf, use_ncx ? "2.0" : "3.0");
+    sb_append(&opf,
+        "\" unique-identifier=\"uid\">"
+        "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+        "<dc:identifier id=\"uid\">urn:uuid:big-book-test</dc:identifier>"
+        "<dc:title>六千章测试图书</dc:title>");
+    if (!use_ncx) {
+        sb_append(&opf,
+            "<meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta>");
+    }
+    sb_append(&opf, "</metadata><manifest>");
+    if (use_ncx) {
+        sb_append(&opf,
+            "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>");
+    } else {
+        sb_append(&opf,
+            "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>");
+    }
+    sb_append(&opf, "<item id=\"css\" href=\"style.css\" media-type=\"text/css\"/>");
+    for (int i = 0; i < BIG_CHAPTERS; i++) {
+        sb_appendf(&opf,
+            "<item id=\"c%05d\" href=\"text/ch_%05d.xhtml\" media-type=\"application/xhtml+xml\"/>\n",
+            i, i);
+    }
+    sb_append(&opf, "</manifest><spine");
+    if (use_ncx) {
+        sb_append(&opf, " toc=\"ncx\"");
+    }
+    sb_append(&opf, ">");
+    for (int i = 0; i < BIG_CHAPTERS; i++) {
+        sb_appendf(&opf, "<itemref idref=\"c%05d\"/>\n", i);
+    }
+    sb_append(&opf, "</spine></package>");
+    assert(opf.len > 512u * 1024u);
+
+    if (use_ncx) {
+        sb_append(&toc,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">"
+            "<head></head><docTitle><text>六千章测试图书</text></docTitle><navMap>\n");
+        int order = 0;
+        for (int i = 0; i < BIG_CHAPTERS; i++) {
+            if (i == BIG_NO_TOC_TITLE || i == BIG_NO_TITLE) {
+                continue;
+            }
+            order++;
+            sb_appendf(&toc,
+                "<navPoint id=\"n%05d\" playOrder=\"%d\"><navLabel><text>目录标题%05d</text></navLabel>"
+                "<content src=\"text/ch_%05d.xhtml\"/></navPoint>\n",
+                i, order, i, i);
+        }
+        sb_append(&toc, "</navMap></ncx>");
+    } else {
+        sb_append(&toc,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\" "
+            "xmlns:epub=\"http://www.idpf.org/2007/ops\">"
+            "<head><title>目录</title></head><body>"
+            "<nav epub:type=\"toc\"><ol>\n");
+        for (int i = 0; i < BIG_CHAPTERS; i++) {
+            if (i == BIG_NO_TOC_TITLE || i == BIG_NO_TITLE) {
+                continue;
+            }
+            sb_appendf(&toc,
+                "<li><a href=\"text/ch_%05d.xhtml\">目录标题%05d</a></li>\n", i, i);
+        }
+        sb_append(&toc, "</ol></nav></body></html>");
+    }
+
+    zw_t zw;
+    if (!zw_open(&zw, path)) {
+        sb_free(&opf);
+        sb_free(&toc);
+        return false;
+    }
+    uint16_t flags = 0x0800;
+    bool ok = zw_add(&zw, "mimetype", "application/epub+zip", 20, 0, flags);
+    if (ok) {
+        ok = zw_add(&zw, "META-INF/container.xml", container, strlen(container), 8, flags);
+    }
+    if (ok) {
+        ok = zw_add(&zw, "OEBPS/content.opf", opf.data, opf.len, 8, flags);
+    }
+    if (ok) {
+        ok = zw_add(&zw, use_ncx ? "OEBPS/toc.ncx" : "OEBPS/nav.xhtml",
+                    toc.data, toc.len, 8, flags);
+    }
+    if (ok) {
+        ok = zw_add(&zw, "OEBPS/style.css", css, strlen(css), 8, flags);
+    }
+    for (int i = 0; ok && i < BIG_CHAPTERS; i++) {
+        char name[64];
+        char content[512];
+        snprintf(name, sizeof(name), "OEBPS/text/ch_%05d.xhtml", i);
+        int n;
+        if (i == BIG_NO_TITLE) {
+            n = snprintf(content, sizeof(content),
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head>"
+                "<body><p>BODY_%05d</p></body></html>", i);
+        } else {
+            n = snprintf(content, sizeof(content),
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\">"
+                "<head><title>章题%05d</title></head>"
+                "<body><h1>第%05d章</h1><p>BODY_%05d</p></body></html>", i, i, i);
+        }
+        assert(n > 0 && (size_t)n < sizeof(content));
+        ok = zw_add(&zw, name, content, (size_t)n, 8, flags);
+    }
+    if (ok) {
+        ok = zw_finish(&zw);
+    } else {
+        zw_abort(&zw);
+    }
+    sb_free(&opf);
+    sb_free(&toc);
+    return ok;
+}
+
+static bool build_long_path_epub(const char *path)
+{
+    static const char container[] =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+        "<rootfiles><rootfile full-path=\"OEBPS/content.opf\" "
+        "media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+    sb_t rel;
+    sb_t full;
+    sb_t opf;
+    sb_t chapter;
+    sb_init(&rel);
+    sb_init(&full);
+    sb_init(&opf);
+    sb_init(&chapter);
+    sb_append(&chapter,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><html "
+        "xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>长路径标题</title></head>"
+        "<body><p>");
+    char chunk[1024];
+    uint32_t seed = 0x12345678u;
+    for (int block = 0; block < 256; block++) {
+        for (size_t i = 0; i < sizeof(chunk); i++) {
+            seed = seed * 1664525u + 1013904223u;
+            chunk[i] = (char)('a' + ((seed >> 24) % 26u));
+        }
+        sb_appendn(&chapter, chunk, sizeof(chunk));
+    }
+    sb_append(&chapter, "</p><p>LONG_PATH_OK</p></body></html>");
+    for (int i = 0; i < 20; i++) {
+        sb_append(&rel, "very_long_directory_name/");
+    }
+    sb_append(&rel, "chapter.xhtml");
+    sb_append(&full, "OEBPS/");
+    sb_append(&full, rel.data);
+    assert(full.len > BOOK_PATH_MAX);
+    sb_append(&opf,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" "
+        "unique-identifier=\"uid\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+        "<dc:identifier id=\"uid\">urn:uuid:long-path-test</dc:identifier>"
+        "<dc:title>长路径测试</dc:title></metadata><manifest>");
+    sb_appendf(&opf,
+        "<item id=\"c1\" href=\"%s\" media-type=\"application/xhtml+xml\"/>",
+        rel.data);
+    sb_append(&opf, "</manifest><spine><itemref idref=\"c1\"/></spine></package>");
+    zw_t zw;
+    bool ok = zw_open(&zw, path);
+    if (ok) {
+        ok = zw_add(&zw, "mimetype", "application/epub+zip", 20, 0, 0x0800);
+    }
+    if (ok) {
+        ok = zw_add(&zw, "META-INF/container.xml", container, strlen(container),
+                    8, 0x0800);
+    }
+    if (ok) {
+        ok = zw_add(&zw, "OEBPS/content.opf", opf.data, opf.len, 8, 0x0800);
+    }
+    if (ok) {
+        ok = zw_add(&zw, full.data, chapter.data, chapter.len, 8, 0x0800);
+    }
+    if (ok) {
+        ok = zw_finish(&zw);
+    } else {
+        zw_abort(&zw);
+    }
+    sb_free(&rel);
+    sb_free(&full);
+    sb_free(&opf);
+    sb_free(&chapter);
     return ok;
 }
 
@@ -447,6 +773,12 @@ static void check_valid_epub(const char *version, bool stored, const char *path)
     assert(strstr(text, "第二章标题") == NULL);
     assert(strstr(text, "不该出现") == NULL);
     book_text_free(text);
+    char label[64];
+    assert(book_chapter_label(book, 0, label, sizeof(label)));
+    assert(strcmp(label, "隐藏标题") == 0);
+    assert(book_chapter_label(book, 1, label, sizeof(label)));
+    assert(strcmp(label, "第二章标题") == 0);
+    assert(!book_chapter_label(book, 2, label, sizeof(label)));
     assert(book_read_chapter(book, 2, &text, &len) == BOOK_ERR_ARG);
     assert(book_read_chapter(book, -1, &text, &len) == BOOK_ERR_ARG);
     book_close(book);
@@ -482,6 +814,10 @@ static void test_txt(void)
     const char *expected = "第一行\n第二行\n";
     assert(len == strlen(expected) && memcmp(text, expected, len) == 0);
     book_text_free(text);
+    char label[64];
+    assert(book_chapter_label(book, 0, label, sizeof(label)));
+    assert(strcmp(label, "bom_crlf") == 0);
+    assert(!book_chapter_label(book, 1, label, sizeof(label)));
     book_close(book);
 
     static const uint8_t bad[] = {'a', 0xFF, 'b'};
@@ -691,6 +1027,108 @@ static void test_progress(void)
     free(b);
 }
 
+static void expect_label(const book_t *book, int index, const char *want)
+{
+    char label[64];
+    bool ok = book_chapter_label(book, index, label, sizeof(label));
+    if (!ok || strcmp(label, want) != 0) {
+        fprintf(stderr, "label %d: ok=%d got='%s' want='%s'\n",
+                index, (int)ok, label, want);
+        assert(0);
+    }
+}
+
+static void check_big_chapter(book_t *book, int index)
+{
+    char *text = NULL;
+    size_t len = 0;
+    assert(book_read_chapter(book, index, &text, &len) == BOOK_OK);
+    char needle[48];
+    snprintf(needle, sizeof(needle), "BODY_%05d", index);
+    expect_substring(text, needle);
+    if (index == BIG_NO_TITLE) {
+        snprintf(needle, sizeof(needle), "第%05d章", index);
+        assert(strstr(text, needle) == NULL);
+    } else {
+        snprintf(needle, sizeof(needle), "第%05d章", index);
+        expect_substring(text, needle);
+    }
+    book_text_free(text);
+}
+
+static void test_big_epub(const char *path, bool use_ncx)
+{
+    assert(build_big_epub(path, use_ncx));
+    book_t *book = NULL;
+    assert(book_open(path, &book) == BOOK_OK);
+    assert(book && book_chapter_count(book) == BIG_CHAPTERS);
+
+    expect_label(book, 0, "目录标题00000");
+    expect_label(book, 1234, "目录标题01234");
+    expect_label(book, BIG_NO_TOC_TITLE, "章题03000");
+    expect_label(book, BIG_NO_TITLE, "ch_04000");
+    expect_label(book, BIG_CHAPTERS - 1, "目录标题05999");
+
+    char tiny[4];
+    assert(book_chapter_label(book, 0, tiny, sizeof(tiny)));
+    assert(strcmp(tiny, "目") == 0);
+    char tmp[8];
+    assert(!book_chapter_label(book, -1, tmp, sizeof(tmp)));
+    assert(!book_chapter_label(book, BIG_CHAPTERS, tmp, sizeof(tmp)));
+    assert(!book_chapter_label(book, 0, NULL, sizeof(tmp)));
+    assert(!book_chapter_label(book, 0, tmp, 0));
+
+    const int order[] = {0, BIG_CHAPTERS - 1, BIG_NO_TOC_TITLE, 1234,
+                         BIG_NO_TITLE, BIG_CHAPTERS - 2, 0};
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        check_big_chapter(book, order[i]);
+    }
+
+    book_progress_set_t *a = malloc(sizeof(*a));
+    book_progress_set_t *b = malloc(sizeof(*b));
+    assert(a && b);
+    book_progress_clear(a);
+    book_progress_clear(b);
+    book_progress_update(a, path, BIG_CHAPTERS - 1, 4321);
+    book_progress_update(a, "/sdcard/later.epub", 10000, 12);
+    const book_progress_entry_t *e = book_progress_find(a, path);
+    assert(e && e->chapter == BIG_CHAPTERS - 1 && e->page == 4321);
+    e = book_progress_find(a, "/sdcard/later.epub");
+    assert(e && e->chapter == 10000 && e->page == 12);
+    char progress_path[256];
+    snprintf(progress_path, sizeof(progress_path), TEST_ROOT "/progress_big.txt");
+    assert(book_progress_save(progress_path, a) == BOOK_OK);
+    assert(book_progress_load(progress_path, b) == BOOK_OK);
+    assert(b->count == 2);
+    e = book_progress_find(b, path);
+    assert(e && e->chapter == BIG_CHAPTERS - 1 && e->page == 4321);
+    e = book_progress_find(b, "/sdcard/later.epub");
+    assert(e && e->chapter == 10000 && e->page == 12);
+    free(a);
+    free(b);
+    book_close(book);
+}
+
+static void test_long_path(void)
+{
+    char path[256];
+    snprintf(path, sizeof(path), TEST_ROOT "/long_path.epub");
+    assert(build_long_path_epub(path));
+    book_t *book = NULL;
+    assert(book_open(path, &book) == BOOK_OK);
+    assert(book && book_chapter_count(book) == 1);
+    char *text = NULL;
+    size_t len = 0;
+    assert(book_read_chapter(book, 0, &text, &len) == BOOK_OK);
+    expect_substring(text, "LONG_PATH_OK");
+    assert(len > 250000);
+    book_text_free(text);
+    char label[64];
+    assert(book_chapter_label(book, 0, label, sizeof(label)));
+    assert(strcmp(label, "长路径标题") == 0);
+    book_close(book);
+}
+
 int main(void)
 {
     make_dirs();
@@ -699,6 +1137,9 @@ int main(void)
     test_errors();
     test_shelf();
     test_progress();
-    puts("book core EPUB/TXT/shelf/progress tests OK");
+    test_big_epub(TEST_ROOT "/big_nav.epub", false);
+    test_big_epub(TEST_ROOT "/big_ncx.epub", true);
+    test_long_path();
+    puts("book core EPUB/TXT/shelf/progress/big tests OK");
     return 0;
 }
