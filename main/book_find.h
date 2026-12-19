@@ -10,6 +10,11 @@ static inline void book_excerpt(char *out,size_t cap,const char *p)
 {
     size_t n=0;
     while (*p && n+1<cap) {
+        if(book_image_index(p)>=0) {
+            if(n+5>=cap) break;
+            memcpy(out+n,"[图]",5);
+            n+=5;p+=4;continue;
+        }
         unsigned char c=*p;
         size_t k=c<128?1:c<224?2:c<240?3:4;
         if(n+k>=cap) break;

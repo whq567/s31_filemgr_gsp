@@ -238,6 +238,29 @@ static void books_result_release(books_result_t *r)
 #define CMD_ART 5
 #define CMD_TEXT 6
 #define CMD_TITLE 7
+#define CMD_PLATE 8
+static lv_obj_t *plate_obj,*auto_btn;
+static lv_img_dsc_t plate;
+static int plate_index=-1;
+static uint32_t plate_gen,auto_since;
+static bool plate_wait;
+static unsigned auto_mode;
+static const unsigned auto_seconds[]={0,10,20,30,60};
+static bool library_visible(void);
+static void auto_change(lv_event_t *e);
+static void plate_clear(void)
+{
+    if(plate_obj) lv_obj_add_flag(plate_obj,LV_OBJ_FLAG_HIDDEN);
+    if(plate.data) {
+        lv_img_cache_invalidate_src(&plate);
+        free((void*)plate.data);
+        plate.data=NULL;
+    }
+    plate_index=-1;
+    plate_wait=false;
+    plate_gen=0;
+    auto_since=lv_tick_get();
+}
 static void books_worker(void *arg)
 {
     (void)arg;
@@ -263,9 +286,12 @@ static void books_worker(void *arg)
         r.type = cmd.type;
         r.err = BOOK_OK;
 
-        if (cmd.type == CMD_ART) {
+        if (cmd.type == CMD_PLATE) {
             r.chapter_index=cmd.chapter;
-            r.text=books_thumbnail(cmd.path);
+            r.text=books_picture(NULL,book,cmd.chapter);
+        } else if (cmd.type == CMD_ART) {
+            r.chapter_index=cmd.chapter;
+            r.text=books_picture(cmd.path,NULL,0);
         } else if (cmd.type == CMD_TEXT || cmd.type == CMD_TITLE) {
             book_batch_t *batch=books_alloc(sizeof(*batch));
             if(batch && book) {
@@ -723,6 +749,9 @@ static bool books_ui_build(void)
     lv_obj_set_style_text_align(s_status_battery, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_add_flag(s_status_bar, LV_OBJ_FLAG_HIDDEN);
 
+    plate_obj=lv_img_create(s_reader_view);
+    lv_obj_add_flag(plate_obj,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(plate_obj,LV_OBJ_FLAG_CLICKABLE);
     s_touch_layer = lv_obj_create(s_reader_view);
     lv_obj_remove_style_all(s_touch_layer);
     lv_obj_set_pos(s_touch_layer, 0, 0);
@@ -767,8 +796,8 @@ static bool books_ui_build(void)
 
     lv_obj_t *menu_bottom = lv_obj_create(s_menu_layer);
     lv_obj_remove_style_all(menu_bottom);
-    lv_obj_set_pos(menu_bottom, 10, 294);
-    lv_obj_set_size(menu_bottom, 440, 158);
+    lv_obj_set_pos(menu_bottom, 10, 246);
+    lv_obj_set_size(menu_bottom, 440, 206);
     lv_obj_set_style_bg_color(menu_bottom, C_CARD, 0);
     lv_obj_set_style_bg_opa(menu_bottom, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(menu_bottom, C_BORDER, 0);
@@ -787,6 +816,7 @@ static bool books_ui_build(void)
     books_button(menu_bottom, "书签", 8, 104, 132, 42, library_tools, NULL);
     books_button(menu_bottom, "章节搜索", 148, 104, 140, 42, library_tools, (void*)1);
     books_button(menu_bottom, "全文搜索", 296, 104, 136, 42, library_tools, (void*)2);
+    auto_btn=books_button(menu_bottom,"自动翻页 · 关",8,154,424,44,auto_change,NULL);
 
     books_appearance_build();
     toc_build();
@@ -1078,6 +1108,7 @@ static void books_shelf_refresh_rows(void)
 
 static void books_clear_chapter_state(void)
 {
+    plate_clear();
     s_anchor = 0;
     s_anchor_valid = false;
     lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
@@ -1094,6 +1125,8 @@ static void books_clear_chapter_state(void)
 
 static void books_release_reader_memory(void)
 {
+    auto_mode=0;
+    if(auto_btn) books_set_label(lv_obj_get_child(auto_btn,0),"自动翻页 · 关");
     books_clear_chapter_state();
     s_chapter_count = 0;
     s_chapter_idx = -1;
@@ -1122,6 +1155,7 @@ static lv_coord_t books_body_width(void)
 
 static void books_render_page(void)
 {
+    plate_clear();
     if (!s_page_label) {
         return;
     }
@@ -1138,10 +1172,17 @@ static void books_render_page(void)
         return;
     }
     const char *lp = s_chapter_text + s_page_offsets[s_page_idx];
+    plate_index=book_image_index(lp);
+    if(plate_index>=0) {
+        books_set_page_message("正在加载插图…");
+        plate_wait=true;
+        return;
+    }
     int limit = s_lines_per_page;
     int lines = 0;
     size_t out = 0;
     while (*lp && lines < limit) {
+        if(book_image_index(lp)>=0) break;
         lv_coord_t width = 0;
         uint32_t n = _lv_txt_get_next_line(lp, &cjk_font_24, 0, books_body_width(),
                                            &width, LV_TEXT_FLAG_NONE);
@@ -1262,6 +1303,7 @@ static void books_finish_pagination(void)
 
 static void books_begin_pagination(int target_page)
 {
+    plate_clear();
     s_pending_target_page = target_page;
     s_page_count = 0;
     s_pag_offset = 0;
@@ -1309,6 +1351,10 @@ static void books_paginate_step(void)
         const char *lp = s_chapter_text + s_pag_offset;
         int lines = 0;
         while (*lp && lines < limit) {
+            if(book_image_index(lp)>=0) {
+                if(!lines) lp+=4+(lp[4]=='\n');
+                break;
+            }
             lv_coord_t width = 0;
             uint32_t n = _lv_txt_get_next_line(lp, &cjk_font_24, 0, books_body_width(),
                                                &width, LV_TEXT_FLAG_NONE);
@@ -1651,8 +1697,18 @@ static void books_turn_next(void)
     }
 }
 
+static void auto_change(lv_event_t *e)
+{
+    auto_mode=e?(auto_mode+1)%(sizeof(auto_seconds)/sizeof(auto_seconds[0])):0;
+    auto_since=lv_tick_get();
+    lv_obj_t *label=lv_obj_get_child(auto_btn,0);
+    if(auto_mode) lv_label_set_text_fmt(label,"自动翻页 · %u 秒",auto_seconds[auto_mode]);
+    else books_set_label(label,"自动翻页 · 关");
+}
+
 static void books_menu_set(bool open)
 {
+    auto_since=lv_tick_get();
     if (!s_menu_layer) {
         return;
     }
@@ -1701,6 +1757,7 @@ static void books_menu_close_cb(lv_event_t *e)
 
 static bool books_touch_blocked(void)
 {
+    if(library_visible()) return true;
     if (s_menu_open) {
         return true;
     }
@@ -1762,6 +1819,23 @@ static void books_touch_cb(lv_event_t *e)
 
 static void books_handle_result(books_result_t *r)
 {
+    if(r->type==CMD_PLATE) {
+        if(!plate_wait || plate_index!=r->chapter_index || plate_gen!=r->gen) return;
+        plate_wait=false;
+        auto_since=lv_tick_get();
+        if(!r->text) {
+            books_set_page_message("插图不可用，请翻页继续");
+            return;
+        }
+        plate=(lv_img_dsc_t){.header.cf=LV_IMG_CF_TRUE_COLOR,.header.w=PLATE_W,
+            .header.h=PLATE_H,.data_size=PLATE_W*PLATE_H*sizeof(lv_color_t),.data=(uint8_t*)r->text};
+        r->text=NULL;
+        books_set_page_message("");
+        lv_img_set_src(plate_obj,&plate);
+        lv_obj_align(plate_obj,LV_ALIGN_BOTTOM_MID,0,-8);
+        lv_obj_clear_flag(plate_obj,LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
     if (r->type >= CMD_ART) {
         library_result(r);
         return;
@@ -1861,6 +1935,19 @@ static void books_tick(lv_timer_t *t)
         library_status();
         s_info_next_ms = now + 1000;
         books_refresh_clock_battery();
+    }
+    bool ready=s_view==BOOKS_VIEW_READER && !s_busy && !s_paginating && s_page_count>0 &&
+               !s_touch.tracking && !books_touch_blocked() && !desk_clock_asleep();
+    if(ready && plate_wait && (!plate_gen || plate_gen!=atomic_load(&s_active_gen))) {
+        if(books_send_cmd(CMD_PLATE,NULL,plate_index)) plate_gen=atomic_load(&s_active_gen);
+    }
+    bool last=s_page_idx+1>=s_page_count && s_chapter_idx+1>=s_chapter_count;
+    books_auto_action_t action=books_auto_step(&auto_since,now,auto_seconds[auto_mode],
+                                              ready && !plate_wait,last);
+    if(action==AUTO_END) auto_change(NULL);
+    else if(action!=AUTO_IDLE) {
+        lv_disp_trig_activity(NULL);
+        if(action==AUTO_ADVANCE) books_turn_next();
     }
     if (s_progress_dirty &&
         (uint32_t)(now - s_progress_dirty_at) >= BOOKS_PROGRESS_SAVE_DELAY_MS) {

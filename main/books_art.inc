@@ -4,11 +4,14 @@
 #include "driver/jpeg_decode.h"
 #define ART_W 126
 #define ART_H 174
-static char *books_thumbnail(const char *path)
+#define PLATE_W 440
+#define PLATE_H 412
+static char *books_picture(const char *path, book_t *book, int index)
 {
+    const unsigned width=path?ART_W:PLATE_W, height=path?ART_H:PLATE_H;
     uint8_t *src=NULL,*rgba=NULL,*jpeg=NULL;
     size_t len=0;
-    book_err_t err=book_extract_cover(path,&src,&len);
+    book_err_t err=path?book_extract_cover(path,&src,&len):book_read_image(book,index,&src,&len);
     if(err!=BOOK_OK || !src) return NULL;
     unsigned w=0,h=0;
     lv_color_t *dst=NULL;
@@ -29,14 +32,14 @@ static char *books_thumbnail(const char *path)
         w=jw;h=jh;
         if(!jpeg || !w || !h) goto out;
     }
-    dst=books_alloc(ART_W*ART_H*sizeof(*dst));
+    dst=books_alloc(width*height*sizeof(*dst));
     if(!dst) goto out;
-    unsigned dw=ART_W,dh=ART_H;
+    unsigned dw=width,dh=height;
     if(w*dh>h*dw) dh=h*dw/w; else dw=w*dh/h;
-    for(unsigned i=0;i<ART_W*ART_H;i++) dst[i]=lv_color_hex(0x223046);
+    for(unsigned i=0;i<width*height;i++) dst[i]=lv_color_hex(0x223046);
     for(unsigned y=0;y<dh;y++) for(unsigned x=0;x<dw;x++) {
         size_t i=(size_t)(y*h/dh)*w+x*w/dw;
-        dst[(y+(ART_H-dh)/2)*ART_W+x+(ART_W-dw)/2]=jpeg?((lv_color_t*)jpeg)[i]:
+        dst[(y+(height-dh)/2)*width+x+(width-dw)/2]=jpeg?((lv_color_t*)jpeg)[i]:
             lv_color_make(rgba[4*i],rgba[4*i+1],rgba[4*i+2]);
     }
 out:

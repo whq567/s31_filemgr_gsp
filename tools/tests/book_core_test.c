@@ -413,6 +413,8 @@ static bool build_epub(const char *path, const fixture_t *f)
         "<html xmlns=\"http://www.w3.org/1999/xhtml\">"
         "<head><title>隐藏标题</title><style>.hide{color:red}</style></head>"
         "<body><h1>第一章</h1>"
+        "<img src=\"../front.jpg\"/><svg><image xlink:href=\"../front.jpg\"/></svg>"
+        "<img src=\"https://example.invalid/missing.jpg\" alt=\"网络图片\"/>"
         "<p>中文&amp;实体&nbsp;测试&lt;一&gt;&quot;引号&quot;</p>"
         "<p>第二段：&#x4E2D;&#25991;，&#20070;。</p>"
         "</body></html>";
@@ -772,6 +774,15 @@ static void check_valid_epub(const char *version, bool stored, const char *path)
     assert(book_read_chapter(book, 0, &text, &len) == BOOK_OK);
     assert(text && len == strlen(text));
     expect_substring(text, "第一章");
+    const char *marker=strchr(text,'\n');
+    assert(marker);
+    int zi=book_image_index(marker+1);
+    assert(zi>=0 && marker[5]=='\n' && book_image_index(marker+6)==zi);
+    expect_substring(text,"网络图片");
+    assert(book_read_image(book,zi,&cover,&bytes)==BOOK_OK && bytes==8 && !memcmp(cover,"TESTJPEG",8));
+    book_text_free((char*)cover);
+    assert(book_read_image(book,-1,&cover,&bytes)==BOOK_ERR_ARG);
+    assert(book_image_index("普通正文")==-1 && book_image_index("\xf3\xb0")==-1);
     expect_substring(text, "中文&实体");
     expect_substring(text, "\xC2\xA0");
     expect_substring(text, "测试<一>\"引号\"");

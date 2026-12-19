@@ -328,6 +328,15 @@ static void test_config(void)
 
 int main(void)
 {
+    uint32_t t=0;
+    assert(books_auto_step(&t,20000,0,true,false)==AUTO_IDLE);
+    assert(books_auto_step(&t,40000,10,false,false)==AUTO_IDLE);
+    assert(books_auto_step(&t,49999,10,true,false)==AUTO_WAIT);
+    assert(books_auto_step(&t,50000,10,true,false)==AUTO_ADVANCE);
+    assert(books_auto_step(&t,50001,10,true,false)==AUTO_WAIT);
+    assert(books_auto_step(&t,50002,10,true,true)==AUTO_END);
+    t=UINT32_MAX-9999;
+    assert(books_auto_step(&t,0,10,true,false)==AUTO_ADVANCE);
     test_colors_and_presets();
     test_layout();
     test_progress_and_anchor();

@@ -56,6 +56,16 @@ typedef struct {
 } book_progress_set_t;
 
 typedef struct book book_t;
+// A standalone private-use codepoint in the rendered chapter identifies a
+// local ZIP entry. Never use a book-provided path to open an external file.
+static inline int book_image_index(const char *p)
+{
+    const unsigned char *b=(const unsigned char *)p;
+    if(!b || b[0]!=0xf3 || b[1]<0xb0 || b[1]>0xb7 ||
+       (b[2]&192)!=128 || (b[3]&192)!=128 || (b[4] && b[4]!='\n')) return -1;
+    return ((b[1]&7)<<12) | ((b[2]&63)<<6) | (b[3]&63);
+}
+book_err_t book_read_image(book_t *book,int index,uint8_t **data,size_t *length);
 book_err_t book_extract_cover(const char *path, uint8_t **data, size_t *length);
 book_err_t book_cover(book_t *book, uint8_t **data, size_t *length);
 

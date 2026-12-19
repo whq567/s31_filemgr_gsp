@@ -1216,7 +1216,13 @@ static const char *const bk_block_tags[] = {
     "td", "th", "dt", "dd", "hr", "br", NULL
 };
 
-static book_err_t bk_xhtml_to_text(const char *input, size_t len, char **out, size_t *out_len)
+static bool bk_zip_lookup(const book_t *, const char *, uint32_t *);
+typedef struct {
+    char base[BK_PATH_MAX], href[BK_PATH_MAX], path[BK_PATH_MAX], scratch[BK_PATH_MAX];
+} image_path_t;
+
+static book_err_t bk_xhtml_to_text(book_t *book, const char *chapter, const char *input,
+                                   size_t len, char **out, size_t *out_len)
 {
     if (!input || !out || !out_len) {
         return BOOK_ERR_ARG;
@@ -1238,11 +1244,14 @@ static book_err_t bk_xhtml_to_text(const char *input, size_t len, char **out, si
     }
     bk_text_t t;
     bk_text_init(&t, buf, len);
+    image_path_t *img=NULL;
+    int svg=0;
     int skip_depth = 0;
     bk_tok_t tok;
     int r;
     while ((r = bk_xml_next(&p, end, &tok)) != 0) {
         if (r < 0) {
+            bk_free(img);
             bk_free(buf);
             return BOOK_ERR_FORMAT;
         }
@@ -1251,6 +1260,34 @@ static book_err_t bk_xhtml_to_text(const char *input, size_t len, char **out, si
             size_t local_len = 0;
             bk_local_name(tok.name, tok.name_len, &local, &local_len);
             bool start = tok.kind == BK_TOK_START;
+            if (!skip_depth && bk_name_is(local,local_len,"svg")) {
+                if(start && !tok.self_closing) ++svg;
+                else if(!start && svg) --svg;
+                continue;
+            }
+            if (!skip_depth && start && (bk_name_is(local,local_len,"img") ||
+                                         bk_name_is(local,local_len,"image"))) {
+                if(!img) {
+                    img=bk_alloc(sizeof(*img));
+                    if(!img) {bk_free(buf);return BOOK_ERR_NO_MEM;}
+                    bk_dirname(chapter,img->base,sizeof(img->base));
+                }
+                uint32_t zi;
+                if ((bk_xml_attr2(tok.attrs,tok.attrs_len,"src","href",img->href,BK_PATH_MAX)==1 ||
+                     bk_xml_attr(tok.attrs,tok.attrs_len,"xlink:href",img->href,BK_PATH_MAX)==1) &&
+                    bk_resolve_path(img->base,img->href,true,img->path,BK_PATH_MAX,img->scratch,BK_PATH_MAX)==BOOK_OK &&
+                    bk_zip_lookup(book,img->path,&zi) && zi<32768) {
+                    bk_tb_break(&t);
+                    if(t.len+4<=t.cap) {
+                        bk_utf8_encode(0xf0000u+zi,t.buf+t.len);
+                        t.len+=4;
+                        bk_tb_break(&t);
+                    } else t.overflow=true;
+                } else if(bk_xml_attr(tok.attrs,tok.attrs_len,"alt",img->href,BK_PATH_MAX)==1) {
+                    bk_append_plain(&t,img->href,strlen(img->href),false);
+                }
+                continue;
+            }
             if (bk_tag_in(local, local_len, bk_skip_tags)) {
                 if (start) {
                     if (!tok.self_closing) {
@@ -1267,10 +1304,11 @@ static book_err_t bk_xhtml_to_text(const char *input, size_t len, char **out, si
             if (bk_tag_in(local, local_len, bk_block_tags)) {
                 bk_tb_break(&t);
             }
-        } else if (skip_depth == 0) {
+        } else if (skip_depth == 0 && !svg) {
             bk_append_plain(&t, tok.ptr, tok.len, tok.kind == BK_TOK_TEXT);
         }
     }
+    bk_free(img);
     if (t.overflow) {
         bk_free(buf);
         return BOOK_ERR_TOO_LARGE;
@@ -2863,7 +2901,7 @@ static book_err_t bk_open_epub(const char *path, book_t **out, bool titles)
             bk_free(zip_to_chapter);
         }
     }
-    if (book->zip_hash) {
+    if (!titles && book->zip_hash) {
         bk_free(book->zip_hash);
         book->zip_hash = NULL;
         book->zip_hash_size = 0;
@@ -3033,6 +3071,15 @@ static book_err_t bk_read_txt(const book_t *book, char **out, size_t *out_len)
     return BOOK_OK;
 }
 
+book_err_t book_read_image(book_t *book,int index,uint8_t **data,size_t *length)
+{
+    if(!data || !length) return BOOK_ERR_ARG;
+    *data=NULL;
+    *length=0;
+    if(!book || book->is_txt || index<0 || (uint32_t)index>=book->entry_count) return BOOK_ERR_ARG;
+    return bk_zip_read_full(book,&book->entries[index],2u*1024*1024,data,length);
+}
+
 book_err_t book_read_chapter(book_t *book, int index, char **text, size_t *len)
 {
     if (!book || !text || !len || index < 0) {
@@ -3066,7 +3113,7 @@ book_err_t book_read_chapter(book_t *book, int index, char **text, size_t *len)
     }
     char *plain = NULL;
     size_t plain_len = 0;
-    err = bk_xhtml_to_text((const char *)raw, raw_len, &plain, &plain_len);
+    err = bk_xhtml_to_text(book,bk_zip_name(book,zi,NULL),(const char *)raw,raw_len,&plain,&plain_len);
     bk_free(raw);
     if (err != BOOK_OK) {
         return err;

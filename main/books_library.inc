@@ -131,6 +131,10 @@ static int mode,mark_first;
 static char mark_file[96],term[128];
 static book_batch_t *hits;
 static bool finding;
+static bool library_visible(void)
+{
+    return tools_panel && !lv_obj_has_flag(tools_panel,LV_OBJ_FLAG_HIDDEN);
+}
 static void library_status(void)
 {
     if(finding) lv_label_set_text_fmt(heading,"搜索 %d/%d  返回取消",

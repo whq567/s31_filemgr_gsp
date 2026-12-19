@@ -10,6 +10,21 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+typedef enum { AUTO_IDLE, AUTO_WAIT, AUTO_ADVANCE, AUTO_END } books_auto_action_t;
+static inline books_auto_action_t books_auto_step(uint32_t *since, uint32_t now,
+                                                 unsigned seconds, bool ready, bool last)
+{
+    if (!seconds || !ready) {
+        *since=now;
+        return AUTO_IDLE;
+    }
+    if (last) return AUTO_END;
+    if (now-*since < seconds*1000u) return AUTO_WAIT;
+    *since=now;
+    return AUTO_ADVANCE;
+}
+
 #include <stdio.h>
 #include <string.h>
 
