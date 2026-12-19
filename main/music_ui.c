@@ -554,6 +554,31 @@ static void lyrics_apply_layout(int box_w, int box_h)
 }
 
 /* ---------------- 播放控制 ---------------- */
+static void show_resume_progress(void)
+{
+    if (s_cur < 0 || !s_have_resume) {
+        return;
+    }
+    if (s_pos) {
+        char b[16];
+        fmt_time(b, sizeof(b), s_resume_ms);
+        lv_label_set_text(s_pos, b);
+    }
+    uint32_t dur = s_meta.duration_ms;
+    if (s_dur) {
+        char b[16];
+        if (dur > 0) {
+            fmt_time(b, sizeof(b), dur);
+        } else {
+            snprintf(b, sizeof(b), "--:--");
+        }
+        lv_label_set_text(s_dur, b);
+    }
+    if (s_bar && dur > 0) {
+        lv_slider_set_value(s_bar, (int32_t)((uint64_t)s_resume_ms * 1000 / dur), LV_ANIM_OFF);
+    }
+}
+
 static void update_play_label(void)
 {
     if (!s_play_img) {
@@ -748,14 +773,7 @@ static void restore_last_track(void)
     s_have_resume = true;
     s_resume_ms = pos;
     s_last_saved_pos = pos;
-    if (s_pos) {
-        char b[16];
-        fmt_time(b, sizeof(b), pos);
-        lv_label_set_text(s_pos, b);
-    }
-    if (s_bar && dur > 0) {
-        lv_slider_set_value(s_bar, (int32_t)((uint64_t)pos * 1000 / dur), LV_ANIM_OFF);
-    }
+    show_resume_progress();
     update_play_label();
     update_bt_label();
     ESP_LOGI(TAG, "恢复上次播放: %s @ %u ms (dur=%u)", s_files[idx].path,
@@ -2146,6 +2164,10 @@ void music_ui_show(void)
     } else if (s_cur >= 0) {
         /* 离开期间封面已释放，回到页面时重新加载 */
         cover_show_meta();
+        if (!s_active) {
+            /* 视频等共享音频路径停止音乐后，页面仍显示保存的曲目和进度。 */
+            show_resume_progress();
+        }
     }
     if (s_cur < 0 && s_file_cnt > 0) {
         playlist_rebuild();

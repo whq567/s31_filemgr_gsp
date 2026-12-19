@@ -7,11 +7,19 @@
 #include "video_ui.h"
 #include "pet.h"
 
+/* Every entry into the video app passes through app_open(); stop background
+ * music before the video list can appear, but keep its saved resume point. */
+static void video_app_show(void)
+{
+    music_ui_stop_playback();
+    video_ui_show();
+}
+
 static const app_entry_t builtin[APP_COUNT] = {
     [APP_HOME]     = {"桌面", false, NULL, home_show, home_hide},
     [APP_FILES]    = {"文件管理", false, NULL, filemgr_show, filemgr_hide},
     [APP_MUSIC]    = {"音乐", false, NULL, music_ui_show, music_ui_hide},
-    [APP_VIDEO]    = {"视频", false, NULL, video_ui_show, video_ui_hide},
+    [APP_VIDEO]    = {"视频", false, NULL, video_app_show, video_ui_hide},
     [APP_PET]      = {"桌宠", false, pet_prepare, pet_open, pet_hide},
     [APP_SETTINGS] = {"设置", true, NULL, settings_open_system, NULL},
     [APP_WIFI]     = {"Wi-Fi", true, NULL, settings_open_wifi, NULL},
