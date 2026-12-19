@@ -23,7 +23,6 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "lvgl.h"
-#include "media_rows.h"
 
 static const char *TAG = "books";
 
@@ -104,6 +103,7 @@ typedef struct {
     uint8_t type;
     uint32_t gen;
     int chapter;
+    uint32_t offset;
     char path[BOOK_PATH_MAX];
 } books_cmd_t;
 
@@ -153,7 +153,14 @@ static lv_obj_t *s_appearance_msg;
 static lv_obj_t *s_prev_btn;
 static lv_obj_t *s_next_btn;
 static lv_timer_t *s_tick;
-static media_rows_t s_rows;
+static void library_build(void);
+static void library_refresh(void);
+static void library_result(books_result_t *r);
+static void library_tools(lv_event_t *e);
+static void library_close(void);
+static uint32_t find_offset;
+static atomic_int find_chapter;
+static void library_status(void);
 
 static books_ui_style_t s_style;
 static books_ui_touch_t s_touch;
@@ -226,6 +233,11 @@ static void books_result_release(books_result_t *r)
     r->text_len = 0;
 }
 
+#include "book_find.h"
+#include "books_art.inc"
+#define CMD_ART 5
+#define CMD_TEXT 6
+#define CMD_TITLE 7
 static void books_worker(void *arg)
 {
     (void)arg;
@@ -251,7 +263,17 @@ static void books_worker(void *arg)
         r.type = cmd.type;
         r.err = BOOK_OK;
 
-        if (cmd.type == BOOKS_CMD_SCAN) {
+        if (cmd.type == CMD_ART) {
+            r.chapter_index=cmd.chapter;
+            r.text=books_thumbnail(cmd.path);
+        } else if (cmd.type == CMD_TEXT || cmd.type == CMD_TITLE) {
+            book_batch_t *batch=books_alloc(sizeof(*batch));
+            if(batch && book) {
+                *batch=(book_batch_t){.chapter=cmd.chapter,.offset=cmd.offset};
+                book_find_batch(book,batch,cmd.path,cmd.type==CMD_TITLE,find_cancel,cmd.gen,&find_chapter);
+                r.text=(char*)batch;
+            } else free(batch);
+        } else if (cmd.type == BOOKS_CMD_SCAN) {
             book_shelf_t *shelf = books_alloc(sizeof(*shelf));
             if (!shelf) {
                 r.err = BOOK_ERR_NO_MEM;
@@ -670,8 +692,7 @@ static bool books_ui_build(void)
     lv_obj_set_scroll_dir(s_shelf_list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_shelf_list, LV_SCROLLBAR_MODE_OFF);
     lv_obj_clear_flag(s_shelf_list, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_CHAIN);
-    media_rows_init(&s_rows, s_shelf_list, books_bind_shelf_row, books_shelf_row_cb, NULL,
-                    C_BTN, C_ACCENT, C_TEXT, &cjk_font_24);
+    library_build();
 
     s_shelf_msg = books_label(s_shelf_view, "", &cjk_font_24, 30, 150, 400, 220, C_MUTED);
     lv_obj_set_style_text_align(s_shelf_msg, LV_TEXT_ALIGN_CENTER, 0);
@@ -746,8 +767,8 @@ static bool books_ui_build(void)
 
     lv_obj_t *menu_bottom = lv_obj_create(s_menu_layer);
     lv_obj_remove_style_all(menu_bottom);
-    lv_obj_set_pos(menu_bottom, 10, 340);
-    lv_obj_set_size(menu_bottom, 440, 112);
+    lv_obj_set_pos(menu_bottom, 10, 294);
+    lv_obj_set_size(menu_bottom, 440, 158);
     lv_obj_set_style_bg_color(menu_bottom, C_CARD, 0);
     lv_obj_set_style_bg_opa(menu_bottom, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(menu_bottom, C_BORDER, 0);
@@ -763,6 +784,9 @@ static bool books_ui_build(void)
     books_button(menu_bottom, "主页", 116, 56, 100, 40, books_reader_home_cb, NULL);
     books_button(menu_bottom, "外观", 224, 56, 100, 40, books_appearance_open_cb, NULL);
     books_button(menu_bottom, "关闭", 332, 56, 100, 40, books_menu_close_cb, NULL);
+    books_button(menu_bottom, "书签", 8, 104, 132, 42, library_tools, NULL);
+    books_button(menu_bottom, "章节搜索", 148, 104, 140, 42, library_tools, (void*)1);
+    books_button(menu_bottom, "全文搜索", 296, 104, 136, 42, library_tools, (void*)2);
 
     books_appearance_build();
     toc_build();
@@ -899,6 +923,7 @@ static bool books_send_cmd(uint8_t type, const char *path, int chapter)
     books_cmd_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.type = type;
+    cmd.offset = find_offset;
     cmd.chapter = chapter;
     cmd.gen = books_next_gen();
     if (path) {
@@ -1048,8 +1073,7 @@ static void books_update_shelf_view(void)
 
 static void books_shelf_refresh_rows(void)
 {
-    int count = s_shelf ? s_shelf->count : 0;
-    media_rows_refresh(&s_rows, count, true);
+    library_refresh();
 }
 
 static void books_clear_chapter_state(void)
@@ -1650,6 +1674,7 @@ static void books_menu_set(bool open)
 
 static void books_hide_reader_overlays(void)
 {
+    library_close();
     books_menu_set(false);
     if (toc) {
         lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
@@ -1737,6 +1762,10 @@ static void books_touch_cb(lv_event_t *e)
 
 static void books_handle_result(books_result_t *r)
 {
+    if (r->type >= CMD_ART) {
+        library_result(r);
+        return;
+    }
     if (r->type == BOOKS_CMD_TOC) {
         if (r->text && toc_first == r->chapter_index) {
             for (int i = 0; i < TOC_ROWS && toc_first+i < s_chapter_count; ++i) {
@@ -1829,6 +1858,7 @@ static void books_tick(lv_timer_t *t)
     }
     uint32_t now = lv_tick_get();
     if (s_view == BOOKS_VIEW_READER && (int32_t)(now - s_info_next_ms) >= 0) {
+        library_status();
         s_info_next_ms = now + 1000;
         books_refresh_clock_battery();
     }
@@ -2237,3 +2267,5 @@ bool books_reading(void)
 {
     return s_shown && s_view == BOOKS_VIEW_READER;
 }
+
+#include "books_library.inc"

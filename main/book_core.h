@@ -56,6 +56,8 @@ typedef struct {
 } book_progress_set_t;
 
 typedef struct book book_t;
+book_err_t book_extract_cover(const char *path, uint8_t **data, size_t *length);
+book_err_t book_cover(book_t *book, uint8_t **data, size_t *length);
 
 const char *book_strerror(book_err_t err);
 

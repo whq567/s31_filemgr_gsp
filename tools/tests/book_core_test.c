@@ -1,4 +1,6 @@
 #include "book_core.h"
+#include "book_find.h"
+static bool cancel_test(unsigned gen) { return gen==0; }
 
 #include <assert.h>
 #include <errno.h>
@@ -440,6 +442,7 @@ static bool build_epub(const char *path, const fixture_t *f)
         "<dc:identifier id=\"uid\">urn:uuid:book-core-test</dc:identifier>"
         "<dc:title>电脑测试图书</dc:title>%s</metadata>"
         "<manifest>"
+        "<item id=\"front\" href=\"front.jpg\" media-type=\"image/jpeg\" %s/>"
         "<item id=\"c2\" href=\"%s\" media-type=\"application/xhtml+xml\"/>"
         "<item id=\"c1\" href=\"%s\" media-type=\"application/xhtml+xml\"/>"
         "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>"
@@ -448,8 +451,9 @@ static bool build_epub(const char *path, const fixture_t *f)
         "</manifest>"
         "<spine>%s</spine></package>",
         f->version ? f->version : "3.0",
-        strcmp(f->version ? f->version : "3.0", "2.0") == 0 ? "" :
+        strcmp(f->version ? f->version : "3.0", "2.0") == 0 ? "<meta name=\"cover\" content=\"front\"/>" :
             "<meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta>",
+        f->version && !strcmp(f->version,"2.0") ? "" : "properties=\"cover-image\"",
         c2_href, c1_href,
         f->linear_no ? "<item id=\"skip\" href=\"text/skip1.xhtml\" media-type=\"application/xhtml+xml\"/>" : "",
         f->no_spine ? "" :
@@ -478,6 +482,7 @@ static bool build_epub(const char *path, const fixture_t *f)
     if (ok && !f->no_opf) {
         ok = zw_add(&zw, "OEBPS/content.opf", opf, strlen(opf), def, flags);
     }
+    if(ok) ok=zw_add(&zw,"OEBPS/front.jpg","TESTJPEG",8,def,flags);
     if (ok) {
         ok = zw_add(&zw, "OEBPS/nav.xhtml", nav, strlen(nav), def, flags);
     }
@@ -750,6 +755,18 @@ static void check_valid_epub(const char *version, bool stored, const char *path)
     book_t *book = NULL;
     assert(book_open(path, &book) == BOOK_OK);
     assert(book && book_chapter_count(book) == 2);
+    uint8_t *cover=NULL;
+    size_t bytes=0;
+    assert(book_cover(book,&cover,&bytes)==BOOK_OK && bytes==8 && !memcmp(cover,"TESTJPEG",8));
+    book_text_free((char*)cover);
+    assert(book_extract_cover(path,&cover,&bytes)==BOOK_OK && bytes==8 && !memcmp(cover,"TESTJPEG",8));
+    book_text_free((char*)cover);
+    book_batch_t batch={0};
+    book_find_batch(book,&batch,"中文",false,cancel_test,0,NULL);
+    assert(!batch.count && !batch.chapter);
+    book_find_batch(book,&batch,"中文",false,cancel_test,1,NULL);
+    assert(batch.count>=2 && batch.hits[0].chapter==0);
+    assert(batch.hits[1].offset>batch.hits[0].offset);
     char *text = NULL;
     size_t len = 0;
     assert(book_read_chapter(book, 0, &text, &len) == BOOK_OK);
@@ -801,6 +818,17 @@ static void test_valid_epubs(void)
 
 static void test_txt(void)
 {
+    const char *many="甲a甲b甲c甲d甲e甲f";
+    write_data(TEST_ROOT "/find.txt",many,strlen(many));
+    book_t *txt=NULL;
+    assert(book_open(TEST_ROOT "/find.txt",&txt)==BOOK_OK);
+    book_batch_t r={0};
+    book_find_batch(txt,&r,"甲",false,cancel_test,1,NULL);
+    assert(r.count==5 && !r.chapter);
+    r.count=0;
+    book_find_batch(txt,&r,"甲",false,cancel_test,1,NULL);
+    assert(r.count==1 && r.hits[0].offset==20 && r.chapter==1);
+    book_close(txt);
     static const char bom_text[] = "\xEF\xBB\xBF" "第一行\r\n第二行\n";
     char path[256];
     snprintf(path, sizeof(path), TEST_ROOT "/bom_crlf.txt");
@@ -1099,6 +1127,13 @@ static void test_big_epub(const char *path, bool use_ncx)
     expect_label(book, BIG_NO_TOC_TITLE, "章题03000");
     expect_label(book, BIG_NO_TITLE, "ch_04000");
     expect_label(book, BIG_CHAPTERS - 1, "目录标题05999");
+    atomic_int progress=0;
+    book_batch_t found={0};
+    book_find_batch(book,&found,"标题05999",true,cancel_test,1,&progress);
+    assert(found.count==1 && found.hits[0].chapter==5999 && progress==6000);
+    found=(book_batch_t){0};
+    book_find_batch(book,&found,"body_05999",false,cancel_test,1,&progress);
+    assert(found.count==1 && found.hits[0].chapter==5999 && progress==6000);
 
     char tiny[4];
     assert(book_chapter_label(book, 0, tiny, sizeof(tiny)));

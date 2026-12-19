@@ -98,6 +98,7 @@ typedef struct {
 } bk_toc_info_t;
 
 struct book {
+    uint32_t cover_plus_one;
     FILE *fp;
     bool is_txt;
     uint32_t file_size;
@@ -2030,6 +2031,7 @@ typedef struct {
     char media[96];
     char props[256];
     char toc_id[BK_ID_MAX];
+    char cover_id[BK_ID_MAX];
 } bk_opf_work_t;
 
 static book_err_t bk_opf_count(const char *doc, const char *end, bk_opf_work_t *w,
@@ -2188,6 +2190,12 @@ static book_err_t bk_parse_opf(book_t *book, uint32_t opf_index, bk_toc_info_t *
                 in_manifest = start && !tok.self_closing;
                 continue;
             }
+            if (start && bk_name_is(local, local_len, "meta") &&
+                bk_xml_attr(tok.attrs, tok.attrs_len, "name", w->media, sizeof(w->media)) == 1 &&
+                !strcmp(w->media,"cover")) {
+                if (bk_xml_attr(tok.attrs,tok.attrs_len,"content",w->cover_id,sizeof(w->cover_id)) != 1)
+                    w->cover_id[0]=0;
+            }
             if (!in_manifest || !start || !bk_name_is(local, local_len, "item")) {
                 continue;
             }
@@ -2221,6 +2229,10 @@ static book_err_t bk_parse_opf(book_t *book, uint32_t opf_index, bk_toc_info_t *
                 text_ok = bk_has_text_suffix(w->href);
             }
             bool is_nav = pa == 1 && bk_props_has_token(w->props, "nav");
+            if (zi >= 0 && ((pa == 1 && bk_props_has_token(w->props,"cover-image")) ||
+                (!book->cover_plus_one && (!strcmp(w->id,"cover") || !strcmp(w->id,"cover-image"))
+                 && !strncmp(w->media,"image/",6))))
+                book->cover_plus_one = (uint32_t)zi + 1;
             bool is_ncx = ma == 1 && bk_media_is_ncx(w->media);
             if (is_nav && zi >= 0 && toc_nav_zip == BK_BAD_U32) {
                 toc_nav_zip = (uint32_t)zi;
@@ -2235,6 +2247,11 @@ static book_err_t bk_parse_opf(book_t *book, uint32_t opf_index, bk_toc_info_t *
                                       text_ok, is_nav, is_ncx);
             }
         }
+    }
+    if (err == BOOK_OK && w->cover_id[0]) {
+        uint32_t ri;
+        if (bk_manifest_find(&map,w->cover_id,&ri) && ri < map.count && map.recs[ri].zip_index >= 0)
+            book->cover_plus_one = (uint32_t)map.recs[ri].zip_index + 1;
     }
     if (err == BOOK_OK && w->toc_id[0]) {
         uint32_t ri = 0;
@@ -2789,7 +2806,7 @@ static book_err_t bk_open_txt(const char *path, book_t **out)
     return BOOK_OK;
 }
 
-static book_err_t bk_open_epub(const char *path, book_t **out)
+static book_err_t bk_open_epub(const char *path, book_t **out, bool titles)
 {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -2830,7 +2847,7 @@ static book_err_t bk_open_epub(const char *path, book_t **out)
     if (err == BOOK_OK) {
         err = bk_parse_opf(book, opf_index, &toc);
     }
-    if (err == BOOK_OK && toc.valid) {
+    if (titles && err == BOOK_OK && toc.valid) {
         int32_t *zip_to_chapter = bk_alloc((size_t)book->entry_count * sizeof(int32_t));
         if (zip_to_chapter) {
             for (uint32_t i = 0; i < book->entry_count; i++) {
@@ -2876,7 +2893,7 @@ book_err_t book_open(const char *path, book_t **out)
         return bk_open_txt(path, out);
     }
     if (bk_ends_with_ci(path, ".epub")) {
-        return bk_open_epub(path, out);
+        return bk_open_epub(path, out, true);
     }
     return BOOK_ERR_UNSUPPORTED;
 }
@@ -2904,6 +2921,27 @@ int book_chapter_count(const book_t *book)
 void book_text_free(char *text)
 {
     bk_free(text);
+}
+
+book_err_t book_extract_cover(const char *path, uint8_t **data, size_t *length)
+{
+    if (!path || !data || !length) return BOOK_ERR_ARG;
+    *data=NULL;
+    *length=0;
+    book_t *book=NULL;
+    book_err_t err=bk_open_epub(path,&book,false);
+    if (err==BOOK_OK) err=book_cover(book,data,length);
+    if (book) book_close(book);
+    return err;
+}
+
+book_err_t book_cover(book_t *book, uint8_t **data, size_t *length)
+{
+    if (!book || !data || !length) return BOOK_ERR_ARG;
+    *data = NULL;
+    *length = 0;
+    if (!book->cover_plus_one) return BOOK_ERR_NOT_FOUND;
+    return bk_zip_read_full(book,&book->entries[book->cover_plus_one-1], 2u*1024*1024,data,length);
 }
 
 bool book_chapter_label(const book_t *book, int index, char *out, size_t cap)
