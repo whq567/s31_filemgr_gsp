@@ -587,9 +587,9 @@
           "kind": "home_tile",
           "page": 0,
           "x": 12,
-          "y": 60,
+          "y": 52,
           "w": 210,
-          "h": 160,
+          "h": 136,
           "z": 10,
           "opacity": 100,
           "blur": 0,
@@ -612,9 +612,9 @@
           "kind": "home_tile",
           "page": 0,
           "x": 238,
-          "y": 60,
+          "y": 52,
           "w": 210,
-          "h": 160,
+          "h": 136,
           "z": 20,
           "opacity": 100,
           "blur": 0,
@@ -637,9 +637,9 @@
           "kind": "home_tile",
           "page": 0,
           "x": 12,
-          "y": 236,
+          "y": 204,
           "w": 210,
-          "h": 160,
+          "h": 136,
           "z": 30,
           "opacity": 100,
           "blur": 0,
@@ -662,9 +662,9 @@
           "kind": "home_tile",
           "page": 0,
           "x": 238,
-          "y": 236,
+          "y": 204,
           "w": 210,
-          "h": 160,
+          "h": 136,
           "z": 40,
           "opacity": 100,
           "blur": 0,
@@ -680,6 +680,1244 @@
           },
           "locked": false,
           "brightness": 100
+        },
+        "home_tile_5": {
+          "kind": "home_tile",
+          "name": "阅读",
+          "title": "阅读",
+          "page": 0,
+          "x": 12,
+          "y": 356,
+          "w": 436,
+          "h": 76,
+          "z": 50,
+          "radius": 22,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "locked": false,
+          "fill": {
+            "type": "solid",
+            "color": "#22534d"
+          },
+          "textColor": "#ffffff",
+          "action": {
+            "id": "books"
+          }
+        }
+      }
+    },
+    "apps": {
+      "elements": {
+        "gallery": {
+          "kind": "menuButton",
+          "name": "相册",
+          "x": 30,
+          "y": 120,
+          "w": 192,
+          "h": 202,
+          "z": 0,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#305478"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "transfer": {
+          "kind": "menuButton",
+          "name": "无线传输",
+          "x": 238,
+          "y": 120,
+          "w": 192,
+          "h": 202,
+          "z": 1,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#17675f"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        }
+      }
+    },
+    "shelf": {
+      "elements": {
+        "panel": {
+          "kind": "menuPanel",
+          "name": "背景",
+          "x": 0,
+          "y": 0,
+          "w": 460,
+          "h": 460,
+          "z": 0,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#0d1117"
+          },
+          "radius": 0
+        },
+        "close": {
+          "kind": "menuButton",
+          "name": "主页",
+          "x": 12,
+          "y": 8,
+          "w": 84,
+          "h": 40,
+          "z": 1,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "heading": {
+          "kind": "menuText",
+          "name": "图书",
+          "x": 112,
+          "y": 12,
+          "w": 160,
+          "h": 32,
+          "z": 2,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "refresh": {
+          "kind": "menuButton",
+          "name": "刷新",
+          "x": 364,
+          "y": 8,
+          "w": 84,
+          "h": 40,
+          "z": 3,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "noteValue": {
+          "kind": "menuText",
+          "name": "共 12 本",
+          "x": 16,
+          "y": 54,
+          "w": 428,
+          "h": 30,
+          "z": 4,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#8b949e"
+        },
+        "tab0": {
+          "kind": "menuButton",
+          "name": "全部",
+          "x": 8,
+          "y": 88,
+          "w": 144,
+          "h": 40,
+          "z": 5,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3",
+          "activeColor": "#1f5091"
+        },
+        "book0Value": {
+          "kind": "menuButton",
+          "name": "书籍 1",
+          "x": 8,
+          "y": 134,
+          "w": 144,
+          "h": 216,
+          "z": 6,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#29425b"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "star0Value": {
+          "kind": "menuButton",
+          "name": "☆ 收藏",
+          "x": 8,
+          "y": 354,
+          "w": 144,
+          "h": 42,
+          "z": 7,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "tab1": {
+          "kind": "menuButton",
+          "name": "最近阅读",
+          "x": 158,
+          "y": 88,
+          "w": 144,
+          "h": 40,
+          "z": 8,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3",
+          "activeColor": "#1f5091"
+        },
+        "book1Value": {
+          "kind": "menuButton",
+          "name": "书籍 2",
+          "x": 158,
+          "y": 134,
+          "w": 144,
+          "h": 216,
+          "z": 9,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#384858"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "star1Value": {
+          "kind": "menuButton",
+          "name": "☆ 收藏",
+          "x": 158,
+          "y": 354,
+          "w": 144,
+          "h": 42,
+          "z": 10,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "tab2": {
+          "kind": "menuButton",
+          "name": "收藏",
+          "x": 308,
+          "y": 88,
+          "w": 144,
+          "h": 40,
+          "z": 11,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3",
+          "activeColor": "#1f5091"
+        },
+        "book2Value": {
+          "kind": "menuButton",
+          "name": "书籍 3",
+          "x": 308,
+          "y": 134,
+          "w": 144,
+          "h": 216,
+          "z": 12,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#344c48"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "star2Value": {
+          "kind": "menuButton",
+          "name": "☆ 收藏",
+          "x": 308,
+          "y": 354,
+          "w": 144,
+          "h": 42,
+          "z": 13,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "prev": {
+          "kind": "menuButton",
+          "name": "上页",
+          "x": 8,
+          "y": 403,
+          "w": 116,
+          "h": 44,
+          "z": 14,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "next": {
+          "kind": "menuButton",
+          "name": "下页",
+          "x": 336,
+          "y": 403,
+          "w": 116,
+          "h": 44,
+          "z": 15,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "pageValue": {
+          "kind": "menuText",
+          "name": "1 / 4",
+          "x": 126,
+          "y": 410,
+          "w": 208,
+          "h": 34,
+          "z": 16,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#8b949e"
+        }
+      }
+    },
+    "readerMenu": {
+      "elements": {
+        "top": {
+          "kind": "menuPanel",
+          "name": "面板",
+          "x": 10,
+          "y": 8,
+          "w": 440,
+          "h": 108,
+          "z": 0,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#161b22"
+          },
+          "radius": 14
+        },
+        "bottom": {
+          "kind": "menuPanel",
+          "name": "面板",
+          "x": 10,
+          "y": 174,
+          "w": 440,
+          "h": 278,
+          "z": 1,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#161b22"
+          },
+          "radius": 14
+        },
+        "timeValue": {
+          "kind": "menuText",
+          "name": "12:30",
+          "x": 24,
+          "y": 14,
+          "w": 69,
+          "h": 32,
+          "z": 2,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "titleValue": {
+          "kind": "menuText",
+          "name": "山间来信",
+          "x": 96,
+          "y": 14,
+          "w": 208,
+          "h": 32,
+          "z": 3,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "batteryValue": {
+          "kind": "menuText",
+          "name": "电量 85%",
+          "x": 310,
+          "y": 14,
+          "w": 126,
+          "h": 32,
+          "z": 4,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "progressValue": {
+          "kind": "menuText",
+          "name": "第 3 章 · 竹林",
+          "x": 24,
+          "y": 46,
+          "w": 412,
+          "h": 32,
+          "z": 5,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "pagesValue": {
+          "kind": "menuText",
+          "name": "本章 5 / 16 页",
+          "x": 24,
+          "y": 78,
+          "w": 412,
+          "h": 32,
+          "z": 6,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "prev": {
+          "kind": "menuButton",
+          "name": "上一页",
+          "x": 18,
+          "y": 182,
+          "w": 100,
+          "h": 59,
+          "z": 7,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "toc": {
+          "kind": "menuButton",
+          "name": "目录",
+          "x": 126,
+          "y": 182,
+          "w": 100,
+          "h": 59,
+          "z": 8,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "fontValue": {
+          "kind": "menuButton",
+          "name": "字号+",
+          "x": 234,
+          "y": 182,
+          "w": 100,
+          "h": 59,
+          "z": 9,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "next": {
+          "kind": "menuButton",
+          "name": "下一页",
+          "x": 342,
+          "y": 182,
+          "w": 100,
+          "h": 59,
+          "z": 10,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "shelf": {
+          "kind": "menuButton",
+          "name": "书架",
+          "x": 18,
+          "y": 249,
+          "w": 100,
+          "h": 59,
+          "z": 11,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "home": {
+          "kind": "menuButton",
+          "name": "主页",
+          "x": 126,
+          "y": 249,
+          "w": 100,
+          "h": 59,
+          "z": 12,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "appearance": {
+          "kind": "menuButton",
+          "name": "外观",
+          "x": 234,
+          "y": 249,
+          "w": 100,
+          "h": 59,
+          "z": 13,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "close": {
+          "kind": "menuButton",
+          "name": "关闭",
+          "x": 342,
+          "y": 249,
+          "w": 100,
+          "h": 59,
+          "z": 14,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "marks": {
+          "kind": "menuButton",
+          "name": "书签",
+          "x": 18,
+          "y": 316,
+          "w": 132,
+          "h": 59,
+          "z": 15,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "chapter": {
+          "kind": "menuButton",
+          "name": "章节搜索",
+          "x": 158,
+          "y": 316,
+          "w": 140,
+          "h": 59,
+          "z": 16,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "search": {
+          "kind": "menuButton",
+          "name": "全文搜索",
+          "x": 306,
+          "y": 316,
+          "w": 136,
+          "h": 59,
+          "z": 17,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "autoValue": {
+          "kind": "menuButton",
+          "name": "自动翻页 · 关",
+          "x": 18,
+          "y": 383,
+          "w": 424,
+          "h": 59,
+          "z": 18,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#21262d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        }
+      }
+    },
+    "gallery": {
+      "elements": {
+        "panel": {
+          "kind": "menuPanel",
+          "name": "背景",
+          "x": 0,
+          "y": 0,
+          "w": 460,
+          "h": 460,
+          "z": 0,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#101821"
+          },
+          "radius": 0
+        },
+        "close": {
+          "kind": "menuButton",
+          "name": "主页",
+          "x": 8,
+          "y": 6,
+          "w": 86,
+          "h": 46,
+          "z": 1,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "refresh": {
+          "kind": "menuButton",
+          "name": "刷新",
+          "x": 100,
+          "y": 6,
+          "w": 86,
+          "h": 46,
+          "z": 2,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "reset": {
+          "kind": "menuButton",
+          "name": "恢复壁纸",
+          "x": 308,
+          "y": 6,
+          "w": 144,
+          "h": 46,
+          "z": 3,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "heading": {
+          "kind": "menuText",
+          "name": "相册",
+          "x": 206,
+          "y": 16,
+          "w": 94,
+          "h": 32,
+          "z": 4,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "pic0Value": {
+          "kind": "menuButton",
+          "name": "照片 1",
+          "x": 8,
+          "y": 60,
+          "w": 144,
+          "h": 165,
+          "z": 5,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "pic1Value": {
+          "kind": "menuButton",
+          "name": "照片 2",
+          "x": 158,
+          "y": 60,
+          "w": 144,
+          "h": 165,
+          "z": 6,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "pic2Value": {
+          "kind": "menuButton",
+          "name": "照片 3",
+          "x": 308,
+          "y": 60,
+          "w": 144,
+          "h": 165,
+          "z": 7,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "pic3Value": {
+          "kind": "menuButton",
+          "name": "照片 4",
+          "x": 8,
+          "y": 231,
+          "w": 144,
+          "h": 165,
+          "z": 8,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "pic4Value": {
+          "kind": "menuButton",
+          "name": "照片 5",
+          "x": 158,
+          "y": 231,
+          "w": 144,
+          "h": 165,
+          "z": 9,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "pic5Value": {
+          "kind": "menuButton",
+          "name": "照片 6",
+          "x": 308,
+          "y": 231,
+          "w": 144,
+          "h": 165,
+          "z": 10,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "prev": {
+          "kind": "menuButton",
+          "name": "上页",
+          "x": 8,
+          "y": 406,
+          "w": 100,
+          "h": 46,
+          "z": 11,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "next": {
+          "kind": "menuButton",
+          "name": "下页",
+          "x": 352,
+          "y": 406,
+          "w": 100,
+          "h": 46,
+          "z": 12,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "pageValue": {
+          "kind": "menuText",
+          "name": "1 / 4 · 24",
+          "x": 115,
+          "y": 416,
+          "w": 230,
+          "h": 32,
+          "z": 13,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        }
+      }
+    },
+    "viewer": {
+      "elements": {
+        "panel": {
+          "kind": "menuPanel",
+          "name": "背景",
+          "x": 0,
+          "y": 0,
+          "w": 460,
+          "h": 460,
+          "z": 0,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#101821"
+          },
+          "radius": 0
+        },
+        "close": {
+          "kind": "menuButton",
+          "name": "返回",
+          "x": 6,
+          "y": 6,
+          "w": 82,
+          "h": 44,
+          "z": 1,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "titleValue": {
+          "kind": "menuText",
+          "name": "1/24  春日.jpg",
+          "x": 98,
+          "y": 14,
+          "w": 346,
+          "h": 32,
+          "z": 2,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "area": {
+          "kind": "menuPanel",
+          "name": "照片显示区",
+          "x": 0,
+          "y": 54,
+          "w": 460,
+          "h": 346,
+          "z": 3,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#121d27"
+          },
+          "radius": 0
+        },
+        "prev": {
+          "kind": "menuButton",
+          "name": "上张",
+          "x": 4,
+          "y": 406,
+          "w": 86,
+          "h": 48,
+          "z": 4,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "next": {
+          "kind": "menuButton",
+          "name": "下张",
+          "x": 95,
+          "y": 406,
+          "w": 86,
+          "h": 48,
+          "z": 5,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "zoomValue": {
+          "kind": "menuButton",
+          "name": "1x",
+          "x": 186,
+          "y": 406,
+          "w": 86,
+          "h": 48,
+          "z": 6,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "slideValue": {
+          "kind": "menuButton",
+          "name": "播放",
+          "x": 277,
+          "y": 406,
+          "w": 86,
+          "h": 48,
+          "z": 7,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#146e69"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "wall": {
+          "kind": "menuButton",
+          "name": "壁纸",
+          "x": 368,
+          "y": 406,
+          "w": 86,
+          "h": 48,
+          "z": 8,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#146e69"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        }
+      }
+    },
+    "transfer": {
+      "elements": {
+        "panel": {
+          "kind": "menuPanel",
+          "name": "背景",
+          "x": 0,
+          "y": 0,
+          "w": 460,
+          "h": 460,
+          "z": 0,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#101821"
+          },
+          "radius": 0
+        },
+        "heading": {
+          "kind": "menuText",
+          "name": "无线传输",
+          "x": 107,
+          "y": 22,
+          "w": 246,
+          "h": 32,
+          "z": 1,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "close": {
+          "kind": "menuButton",
+          "name": "返回",
+          "x": 12,
+          "y": 10,
+          "w": 82,
+          "h": 48,
+          "z": 2,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#26394d"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "bodyValue": {
+          "kind": "menuText",
+          "name": "连接 Wi-Fi 后开启传输",
+          "x": 11,
+          "y": 100,
+          "w": 438,
+          "h": 100,
+          "z": 3,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "statusValue": {
+          "kind": "menuText",
+          "name": "等待浏览器连接",
+          "x": 12,
+          "y": 208,
+          "w": 436,
+          "h": 40,
+          "z": 4,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
+        },
+        "actionValue": {
+          "kind": "menuButton",
+          "name": "开启传输",
+          "x": 90,
+          "y": 266,
+          "w": 280,
+          "h": 60,
+          "z": 5,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "solid",
+            "color": "#146e69"
+          },
+          "radius": 12,
+          "textColor": "#e6edf3"
+        },
+        "hintValue": {
+          "kind": "menuText",
+          "name": "同一可信局域网 · HTTP 明文\n浏览器输入上方地址及访问码\n退出或空闲十分钟后关闭",
+          "x": 6,
+          "y": 346,
+          "w": 448,
+          "h": 108,
+          "z": 6,
+          "opacity": 100,
+          "brightness": 100,
+          "blur": 0,
+          "fill": {
+            "type": "default"
+          },
+          "textColor": "#e6edf3"
         }
       }
     },

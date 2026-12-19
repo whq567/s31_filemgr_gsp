@@ -32,15 +32,15 @@ static inline books_auto_action_t books_auto_step(uint32_t *since, uint32_t now,
 #define BOOKS_UI_HEIGHT 460
 #define BOOKS_UI_STATUS_H 28
 
-#define BOOKS_UI_EDGE_TAP 72
+#define BOOKS_UI_PULL_ZONE 40
+#define BOOKS_UI_PULL_DISTANCE 60
 #define BOOKS_UI_SWIPE_MIN 56
 #define BOOKS_UI_TAP_MOVE_MAX 18
 #define BOOKS_UI_TAP_MS_MAX 700
 
 #define BOOKS_UI_LINE_HEIGHT 25
 #define BOOKS_UI_BASE_LINE 4
-#define BOOKS_UI_ZOOM_NONE 256
-#define BOOKS_UI_ZOOM_LARGE 341
+#define BOOKS_UI_LARGE_LINE_HEIGHT 33
 
 #define BOOKS_UI_MARGIN_MIN 8
 #define BOOKS_UI_MARGIN_MAX 40
@@ -67,9 +67,7 @@ typedef struct {
     int body_y;
     int body_w;
     int body_h;
-    int logical_w;
-    int logical_h;
-    int zoom;
+    int line_height;
     int max_lines;
 } books_ui_layout_t;
 
@@ -78,6 +76,7 @@ typedef enum {
     BOOKS_UI_ACTION_PREV,
     BOOKS_UI_ACTION_NEXT,
     BOOKS_UI_ACTION_MENU,
+    BOOKS_UI_ACTION_QUICK,
 } books_ui_action_t;
 
 typedef struct {
@@ -299,10 +298,8 @@ static inline books_ui_layout_t books_ui_layout_compute(const books_ui_style_t *
     out.body_y = top;
     out.body_w = BOOKS_UI_WIDTH - margin * 2;
     out.body_h = BOOKS_UI_HEIGHT - margin * 2 - (status ? BOOKS_UI_STATUS_H : 0);
-    out.zoom = large_font ? BOOKS_UI_ZOOM_LARGE : BOOKS_UI_ZOOM_NONE;
-    out.logical_w = out.body_w * BOOKS_UI_ZOOM_NONE / out.zoom;
-    out.logical_h = out.body_h * BOOKS_UI_ZOOM_NONE / out.zoom;
-    int lines = out.logical_h / (BOOKS_UI_LINE_HEIGHT + line_space);
+    out.line_height = large_font ? BOOKS_UI_LARGE_LINE_HEIGHT : BOOKS_UI_LINE_HEIGHT;
+    int lines = out.body_h / (out.line_height + line_space);
     out.max_lines = lines > 0 ? lines : 1;
     return out;
 }
@@ -389,18 +386,15 @@ static inline books_ui_action_t books_ui_touch_end(books_ui_touch_t *touch, int 
     if (adx >= BOOKS_UI_SWIPE_MIN && adx > ady) {
         return dx < 0 ? BOOKS_UI_ACTION_NEXT : BOOKS_UI_ACTION_PREV;
     }
+    if (ady > adx) {
+        if (dy <= -BOOKS_UI_SWIPE_MIN) return BOOKS_UI_ACTION_MENU;
+        if (touch->start_y < BOOKS_UI_PULL_ZONE && dy > BOOKS_UI_PULL_DISTANCE)
+            return BOOKS_UI_ACTION_QUICK;
+    }
     if (adx <= BOOKS_UI_TAP_MOVE_MAX && ady <= BOOKS_UI_TAP_MOVE_MAX &&
         duration <= BOOKS_UI_TAP_MS_MAX) {
-        if (x <= BOOKS_UI_EDGE_TAP) {
-            return BOOKS_UI_ACTION_PREV;
-        }
-        if (width <= 0) {
-            width = BOOKS_UI_WIDTH;
-        }
-        if (x >= width - BOOKS_UI_EDGE_TAP) {
-            return BOOKS_UI_ACTION_NEXT;
-        }
-        return BOOKS_UI_ACTION_MENU;
+        if (width <= 0) width = BOOKS_UI_WIDTH;
+        return x * 3 < width ? BOOKS_UI_ACTION_PREV : BOOKS_UI_ACTION_NEXT;
     }
     return BOOKS_UI_ACTION_NONE;
 }

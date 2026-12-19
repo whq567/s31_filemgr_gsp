@@ -3,7 +3,7 @@
 static lv_obj_t *tiles[3], *covers[3], *stars[3], *tabs[3], *counter;
 static lv_img_dsc_t images[3];
 static book_progress_set_t *fav, *marks;
-static int tab, first_book, visible[3], num_books, art_slot;
+static int tab, first_book, num_books, art_slot;
 static void drop_art(void)
 {
     for(int i=0;i<3;i++) {
@@ -41,7 +41,7 @@ static void library_refresh(void)
     }
     if(first_book>=num_books) first_book=num_books?(num_books-1)/3*3:0;
     for(int i=0;i<3;i++) {
-        lv_obj_set_style_bg_color(tabs[i],i==tab?C_ACCENT:C_BTN,0);
+        theme_menu_select(tabs[i],i==tab);
         int idx=first_book+i<num_books?ids[first_book+i]:-1;
         visible[i]=idx;
         if(idx<0) {
@@ -51,10 +51,9 @@ static void library_refresh(void)
         }
         lv_obj_clear_flag(tiles[i],LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(stars[i],LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_user_data(tiles[i],(void*)(intptr_t)idx);
-        books_bind_shelf_row(lv_obj_get_child(tiles[i],0),idx);
+        books_bind_shelf_row(theme_button_label(tiles[i]),idx);
         bool liked=fav && book_progress_find(fav,s_shelf->paths[idx]);
-        books_set_label(lv_obj_get_child(stars[i],0),liked?"★ 已收藏":"☆ 收藏");
+        books_set_label(theme_button_label(stars[i]),liked?"★ 已收藏":"☆ 收藏");
     }
     if(num_books) lv_label_set_text_fmt(counter,"%d / %d",first_book/3+1,(num_books+2)/3);
     else books_set_label(counter,tab==1?"暂无最近阅读":tab==2?"暂无收藏":"");
@@ -97,31 +96,38 @@ static void library_build(void)
 {
     fav=books_alloc(sizeof(*fav));
     if(fav) {book_progress_clear(fav);book_progress_load(FAV_FILE,fav);}
-    lv_obj_t *p=s_shelf_list;
+    lv_obj_t *p=s_shelf_view;
     lv_obj_clear_flag(p,LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_all(p,0,0);
-    const char *names[]={"全部","最近阅读","收藏"};
+    const char *tab_ids[]={"tab0","tab1","tab2"};
+    const char *book_ids[]={"book0Value","book1Value","book2Value"};
+    const char *star_ids[]={"star0Value","star1Value","star2Value"};
     for(int i=0;i<3;i++) {
-        int x=4+i*150;
-        tabs[i]=books_button(p,names[i],x,0,144,40,shelf_action,(void*)(intptr_t)i);
-        tiles[i]=books_button(p,"",x,46,144,216,books_shelf_row_cb,NULL);
-        lv_obj_set_style_bg_color(tiles[i],lv_color_hex(i==0?0x29425b:i==1?0x384858:0x344c48),0);
-        lv_obj_t *title=lv_obj_get_child(tiles[i],0);
-        lv_obj_set_width(title,136);
+        tabs[i]=theme_menu_bind(p,tab_ids[i],shelf_action,i);
+        tiles[i]=theme_menu_bind(p,book_ids[i],books_shelf_row_cb,i);
+        lv_obj_t *title=theme_button_label(tiles[i]);
+        lv_obj_set_width(title,LV_PCT(94));
         lv_label_set_long_mode(title,LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_align(title,LV_TEXT_ALIGN_CENTER,0);
         lv_obj_align(title,LV_ALIGN_BOTTOM_MID,0,-5);
-        books_label(tiles[i],"图书",&cjk_font_24,46,72,64,32,C_MUTED);
+        lv_obj_t *placeholder=books_label(tiles[i],"图书",&cjk_font_24,0,0,64,32,C_MUTED);
+        lv_obj_set_style_text_align(placeholder,LV_TEXT_ALIGN_CENTER,0);
+        lv_obj_align(placeholder,LV_ALIGN_CENTER,0,-14);
         covers[i]=lv_img_create(tiles[i]);
         lv_obj_clear_flag(covers[i],LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_align(covers[i],LV_ALIGN_TOP_MID,0,6);
-        stars[i]=books_button(p,"",x,266,144,42,shelf_action,(void*)(intptr_t)(5+i));
+        int w=lv_obj_get_style_width(tiles[i],0)-8;
+        int h=lv_obj_get_style_height(tiles[i],0)-42;
+        int scale_x=w*256/ART_W, scale_y=h*256/ART_H;
+        int scale=scale_x<scale_y?scale_x:scale_y;
+        lv_img_set_zoom(covers[i],scale<1?1:scale);
+        lv_obj_align(covers[i],LV_ALIGN_CENTER,0,-15);
+        stars[i]=theme_menu_bind(p,star_ids[i],shelf_action,5+i);
         lv_obj_add_flag(tiles[i],LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(stars[i],LV_OBJ_FLAG_HIDDEN);
     }
-    books_button(p,"上页",4,315,116,44,shelf_action,(void*)3);
-    books_button(p,"下页",332,315,116,44,shelf_action,(void*)4);
-    counter=books_label(p,"",&cjk_font_24,122,322,208,34,C_MUTED);
+    theme_menu_bind(p,"prev",shelf_action,3);
+    theme_menu_bind(p,"next",shelf_action,4);
+    counter=theme_menu_item(p,"pageValue");
     lv_obj_set_style_text_align(counter,LV_TEXT_ALIGN_CENTER,0);
 }
 

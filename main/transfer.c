@@ -1,5 +1,6 @@
 #include "media_apps.h"
 #include "media_panel.h"
+#include "theme_ui.h"
 #include "transfer_path.h"
 #include "esp_http_server.h"
 #include "esp_netif.h"
@@ -202,7 +203,7 @@ static void refresh(lv_timer_t *t)
     if(prev!=state || !t) {
         prev=state;last=-1;
         const char *btn=state==ONLINE?"停止传输":state==STOPPING?"正在关闭":state==STARTING?"正在启动":"开启传输";
-        lv_label_set_text(lv_obj_get_child(action,0),btn);
+        lv_label_set_text(theme_button_label(action),btn);
         if(state==ONLINE) lv_label_set_text_fmt(body,"%s\n\n访问码   %s",address,code);
         else lv_label_set_text(body,state==FAILED?"启动失败，请检查 Wi-Fi":state==OFF?"连接 Wi-Fi 后开启传输":"请稍候…");
         lv_label_set_text(status,"");
@@ -231,12 +232,13 @@ void transfer_show(void)
 {
     if(!panel) {
         panel=media_panel(lv_scr_act(),0,0,460,460,0x101821);
-        media_label(panel,"无线传输",22,246);
-        media_button(panel,"返回",12,10,82,48,0x26394d,press,1);
-        body=media_label(panel,"",100,438);
-        status=media_label(panel,"",208,436);
-        action=media_button(panel,"开启传输",90,266,280,60,0x146e69,press,0);
-        media_label(panel,"同一可信局域网 · HTTP 明文\n浏览器输入上方地址及访问码\n退出或空闲十分钟后关闭",346,448);
+        theme_menu_populate(panel,MENU_TRANSFER,NULL);
+        theme_menu_bind(panel,"close",press,1);
+        body=theme_menu_item(panel,"bodyValue");
+        status=theme_menu_item(panel,"statusValue");
+        action=theme_menu_bind(panel,"actionValue",press,0);
+        const char *center[]={"heading","bodyValue","statusValue","hintValue"};
+        for(int i=0;i<4;i++) lv_obj_set_style_text_align(theme_menu_item(panel,center[i]),LV_TEXT_ALIGN_CENTER,0);
         timer=lv_timer_create(refresh,300,NULL);
     }
     lv_obj_move_foreground(panel);

@@ -97,8 +97,7 @@ static void test_layout(void)
     books_ui_layout_t normal = books_ui_layout_compute(&style, false);
     assert(normal.body_x == 20 && normal.body_y == 20);
     assert(normal.body_w == 420 && normal.body_h == 420);
-    assert(normal.logical_w == 420 && normal.logical_h == 420);
-    assert(normal.zoom == BOOKS_UI_ZOOM_NONE);
+    assert(normal.line_height == 25);
     assert(normal.max_lines == 15);
 
     style.status_bar = 1;
@@ -109,10 +108,8 @@ static void test_layout(void)
 
     style.status_bar = 0;
     books_ui_layout_t large = books_ui_layout_compute(&style, true);
-    assert(large.zoom == BOOKS_UI_ZOOM_LARGE);
-    assert(large.logical_w == 420 * BOOKS_UI_ZOOM_NONE / BOOKS_UI_ZOOM_LARGE);
-    assert(large.logical_w * BOOKS_UI_ZOOM_LARGE / BOOKS_UI_ZOOM_NONE <= large.body_w);
-    assert(large.logical_h * BOOKS_UI_ZOOM_LARGE / BOOKS_UI_ZOOM_NONE <= large.body_h);
+    assert(large.line_height == 33);
+    assert(large.max_lines == 420 / (33 + style.line_space));
     assert(large.max_lines >= 1);
 
     const uint8_t margins[] = {
@@ -133,10 +130,8 @@ static void test_layout(void)
                     assert(l.body_x > 0 && l.body_y > 0);
                     assert(l.body_x + l.body_w <= BOOKS_UI_WIDTH);
                     assert(l.body_y + l.body_h <= BOOKS_UI_HEIGHT);
-                    assert(l.logical_w > 0 && l.logical_h > 0);
                     assert(l.max_lines >= 1);
-                    assert(l.logical_w * l.zoom / BOOKS_UI_ZOOM_NONE <= l.body_w);
-                    assert(l.logical_h * l.zoom / BOOKS_UI_ZOOM_NONE <= l.body_h);
+                    assert(l.max_lines * (l.line_height + spaces[j]) <= l.body_h);
                 }
             }
         }
@@ -171,6 +166,10 @@ static void test_gestures(void)
     books_ui_touch_t touch;
     memset(&touch, 0, sizeof(touch));
 
+    books_ui_touch_begin(&touch, 230, 5, 1000);
+    assert(books_ui_touch_end(&touch, 228, 95, 1200, 460) == BOOKS_UI_ACTION_QUICK);
+    books_ui_touch_begin(&touch, 230, 105, 1000);
+    assert(books_ui_touch_end(&touch, 228, 195, 1200, 460) == BOOKS_UI_ACTION_NONE);
     books_ui_touch_begin(&touch, 230, 230, 1000);
     assert(books_ui_touch_end(&touch, 130, 230, 1200, BOOKS_UI_WIDTH) ==
            BOOKS_UI_ACTION_NEXT);
@@ -189,24 +188,24 @@ static void test_gestures(void)
            BOOKS_UI_ACTION_NEXT);
     books_ui_touch_begin(&touch, 230, 230, 1000);
     assert(books_ui_touch_end(&touch, 230, 230, 1100, BOOKS_UI_WIDTH) ==
-           BOOKS_UI_ACTION_MENU);
+           BOOKS_UI_ACTION_NEXT);
 
-    books_ui_touch_begin(&touch, 72, 230, 1000);
-    assert(books_ui_touch_end(&touch, 72, 230, 1100, BOOKS_UI_WIDTH) ==
+    books_ui_touch_begin(&touch, 153, 230, 1000);
+    assert(books_ui_touch_end(&touch, 153, 230, 1100, BOOKS_UI_WIDTH) ==
            BOOKS_UI_ACTION_PREV);
-    books_ui_touch_begin(&touch, 73, 230, 1000);
-    assert(books_ui_touch_end(&touch, 73, 230, 1100, BOOKS_UI_WIDTH) ==
-           BOOKS_UI_ACTION_MENU);
+    books_ui_touch_begin(&touch, 154, 230, 1000);
+    assert(books_ui_touch_end(&touch, 154, 230, 1100, BOOKS_UI_WIDTH) ==
+           BOOKS_UI_ACTION_NEXT);
     books_ui_touch_begin(&touch, 387, 230, 1000);
     assert(books_ui_touch_end(&touch, 387, 230, 1100, BOOKS_UI_WIDTH) ==
-           BOOKS_UI_ACTION_MENU);
+           BOOKS_UI_ACTION_NEXT);
     books_ui_touch_begin(&touch, 388, 230, 1000);
     assert(books_ui_touch_end(&touch, 388, 230, 1100, BOOKS_UI_WIDTH) ==
            BOOKS_UI_ACTION_NEXT);
 
     books_ui_touch_begin(&touch, 230, 230, 1000);
     assert(books_ui_touch_end(&touch, 230, 100, 1200, BOOKS_UI_WIDTH) ==
-           BOOKS_UI_ACTION_NONE);
+           BOOKS_UI_ACTION_MENU);
     assert(books_ui_touch_end(&touch, 230, 100, 1300, BOOKS_UI_WIDTH) ==
            BOOKS_UI_ACTION_NONE);
 
@@ -216,7 +215,7 @@ static void test_gestures(void)
 
     books_ui_touch_begin(&touch, 230, 230, 1000);
     assert(books_ui_touch_end(&touch, 220, 235, 1100, BOOKS_UI_WIDTH) ==
-           BOOKS_UI_ACTION_MENU);
+           BOOKS_UI_ACTION_NEXT);
 
     books_ui_touch_begin(&touch, 230, 230, 1000);
     assert(books_ui_touch_end(&touch, 174, 230, 1200, BOOKS_UI_WIDTH) ==

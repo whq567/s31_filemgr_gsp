@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-LV_FONT_DECLARE(cjk_font_24);
+#include "books_font.h"
 LV_FONT_DECLARE(symbol_font_24);
 LV_FONT_DECLARE(lv_font_montserrat_16);
 
@@ -153,6 +153,11 @@ static const uint32_t lv_symbols[] = {
 
 int main(void)
 {
+    check_glyph(&reader_large, "reader", &reader_large, 0x4e2d);
+    check_glyph(&reader_large, "reader", &reader_large, 0x6587);
+    check_glyph(&reader_large, "reader", &reader_large, 'A');
+    if (lv_font_get_glyph_width(&reader_large, 0x4e2d, 0) != 32)
+        fail_message("reader CJK advance is not 32");
     if (cjk_font_24.fallback != &symbol_font_24) {
         fail_message("cjk_font_24.fallback is not symbol_font_24");
     }

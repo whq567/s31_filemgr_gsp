@@ -1,5 +1,6 @@
 #include "media_apps.h"
 #include "media_panel.h"
+#include "theme_ui.h"
 #include "photo.h"
 #include "home.h"
 #include "esp_heap_caps.h"
@@ -18,8 +19,6 @@
 #define LIMIT 256
 #define PER 6
 #define WALL "/sdcard/config/gallery.rgb"
-#define B 0x26394d
-#define A 0x146e69
 enum { SCAN, THUMB, PHOTO, WALL_SET, WALL_RESET };
 enum { HOME, REFRESH, LEFT, RIGHT, GRID, PREV, NEXT, ZOOM, SLIDE, SAVE, RESET, PICK=20 };
 typedef struct { int count; bool truncated; char names[LIMIT][320]; } album_t;
@@ -145,7 +144,7 @@ static void show_grid(void)
         int idx=first+i;
         if(idx>=n) {lv_obj_add_flag(cards[i],LV_OBJ_FLAG_HIDDEN);continue;}
         lv_obj_clear_flag(cards[i],LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(lv_obj_get_child(cards[i],0),strrchr(album->names[idx],'/')+1);
+        lv_label_set_text(theme_button_label(cards[i]),strrchr(album->names[idx],'/')+1);
     }
     if(n) lv_label_set_text_fmt(page,"%d/%d · %d%s",first/PER+1,(n+PER-1)/PER,n,album->truncated?"+":"");
     else lv_label_set_text(page,"");
@@ -162,8 +161,8 @@ static void show_photo(int idx)
     if(zoom) lv_obj_add_flag(area,LV_OBJ_FLAG_SCROLLABLE);
     else lv_obj_clear_flag(area,LV_OBJ_FLAG_SCROLLABLE);
     lv_label_set_text_fmt(title,"%d/%d  %s",index_now+1,album->count,strrchr(album->names[index_now],'/')+1);
-    lv_label_set_text(lv_obj_get_child(slide,0),playing?"暂停":"播放");
-    lv_label_set_text(lv_obj_get_child(zoom_btn,0),zoom==0?"1x":zoom==1?"1.5x":"2x");
+    lv_label_set_text(theme_button_label(slide),playing?"暂停":"播放");
+    lv_label_set_text(theme_button_label(zoom_btn),zoom==0?"1x":zoom==1?"1.5x":"2x");
     lv_label_set_text(lv_obj_get_child(area,0),"加载中…");
 }
 static void tick(lv_timer_t *t)
@@ -187,7 +186,7 @@ static void tick(lv_timer_t *t)
                 if(job.type==PHOTO) {
                     lv_label_set_text(lv_obj_get_child(area,0),image[i].data?"":"图片过大或格式不支持");
                     lv_obj_update_layout(area);
-                    lv_obj_scroll_to(area,(job.w-460)/2,(job.h-346)/2,LV_ANIM_OFF);
+                    lv_obj_scroll_to(area,(job.w-lv_obj_get_width(area))/2,(job.h-lv_obj_get_height(area))/2,LV_ANIM_OFF);
                     loaded=true;since=lv_tick_get();
                 }
             }
@@ -198,13 +197,15 @@ static void tick(lv_timer_t *t)
     if(atomic_load(&state)) return;
     if(rescan) {rescan=false;start(SCAN,0,0,0,0);}
     else if(viewer) {
-        if(!loaded) start(PHOTO,PER,index_now,460+230*zoom,346+173*zoom);
+        if(!loaded) start(PHOTO,PER,index_now,lv_obj_get_style_width(area,0)*(2+zoom)/2,lv_obj_get_style_height(area,0)*(2+zoom)/2);
         else if(playing) {
             lv_disp_trig_activity(NULL);
             if(lv_tick_elaps(since)>=5000) show_photo(index_now+1);
         }
     } else if(album && thumb<PER && first+thumb<album->count) {
-        start(THUMB,thumb,first+thumb,138,133);
+        int w=lv_obj_get_style_width(cards[thumb],0)-6;
+        int h=lv_obj_get_style_height(cards[thumb],0)-32;
+        start(THUMB,thumb,first+thumb,w>0?w:1,h>0?h:1);
         thumb++;
     }
 }
@@ -228,11 +229,11 @@ static void press(lv_event_t *e)
     case SLIDE:
         playing=!playing;since=lv_tick_get();
         if(playing && zoom){zoom=0;show_photo(index_now);}
-        lv_label_set_text(lv_obj_get_child(slide,0),playing?"暂停":"播放");
+        lv_label_set_text(theme_button_label(slide),playing?"暂停":"播放");
         break;
     case SAVE:
         playing=false;
-        lv_label_set_text(lv_obj_get_child(slide,0),"播放");
+        lv_label_set_text(theme_button_label(slide),"播放");
         lv_label_set_text(title,start(WALL_SET,0,index_now,460,460)?"正在保存壁纸":"请等加载完成");
         break;
     default:if(id>=PICK && first+id-PICK<album->count){zoom=0;show_photo(first+id-PICK);}
@@ -252,15 +253,20 @@ static void build(void)
 {
     root=media_panel(lv_scr_act(),0,0,460,460,0x101821);
     grid=media_panel(root,0,0,460,460,0x101821);
-    media_button(grid,"主页",8,6,86,46,B,press,HOME);
-    media_button(grid,"刷新",100,6,86,46,B,press,REFRESH);
-    media_button(grid,"恢复壁纸",308,6,144,46,B,press,RESET);
-    lv_obj_t *l=media_label(grid,"相册",16,88);
-    lv_obj_set_x(l,14);
+    theme_menu_populate(grid,MENU_GALLERY,NULL);
+    theme_menu_bind(grid,"close",press,HOME);
+    theme_menu_bind(grid,"refresh",press,REFRESH);
+    theme_menu_bind(grid,"reset",press,RESET);
+    theme_menu_bind(grid,"prev",press,LEFT);
+    theme_menu_bind(grid,"next",press,RIGHT);
+    page=theme_menu_item(grid,"pageValue");
+    lv_obj_set_style_text_align(page,LV_TEXT_ALIGN_CENTER,0);
     for(int i=0;i<PER;i++){
-        cards[i]=media_button(grid,"",8+(i%3)*150,60+(i/3)*171,144,165,B,press,PICK+i);
-        l=lv_obj_get_child(cards[i],0);
-        lv_obj_set_width(l,136);
+        char key[20];
+        snprintf(key,sizeof(key),"pic%dValue",i);
+        cards[i]=theme_menu_bind(grid,key,press,PICK+i);
+        lv_obj_t *l=theme_button_label(cards[i]);
+        lv_obj_set_width(l,LV_PCT(94));
         lv_label_set_long_mode(l,LV_LABEL_LONG_DOT);
         lv_obj_align(l,LV_ALIGN_BOTTOM_MID,0,-3);
         pics[i]=lv_img_create(cards[i]);
@@ -268,26 +274,25 @@ static void build(void)
         lv_obj_align(pics[i],LV_ALIGN_TOP_MID,0,2);
     }
     msg=media_label(grid,"",156,436);
-    media_button(grid,"上页",8,406,100,46,B,press,LEFT);
-    media_button(grid,"下页",352,406,100,46,B,press,RIGHT);
-    page=media_label(grid,"",416,230);
     view=media_panel(root,0,0,460,460,0x101821);
-    media_button(view,"返回",6,6,82,44,B,press,GRID);
-    title=media_label(view,"",14,346);
+    theme_menu_populate(view,MENU_VIEWER,NULL);
+    theme_menu_bind(view,"close",press,GRID);
+    title=theme_menu_item(view,"titleValue");
     lv_label_set_long_mode(title,LV_LABEL_LONG_DOT);
-    lv_obj_align(title,LV_ALIGN_TOP_LEFT,98,14);
-    area=media_panel(view,0,54,460,346,0x121d27);
+    area=theme_menu_item(view,"area");
+    lv_obj_add_flag(area,LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(area,LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(area,swipe,LV_EVENT_GESTURE,NULL);
     lv_obj_add_flag(area,LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scrollbar_mode(area,LV_SCROLLBAR_MODE_OFF);
-    media_label(area,"",150,406);
+    lv_obj_center(media_label(area,"",0,LV_PCT(96)));
     pics[PER]=lv_img_create(area);
     lv_obj_clear_flag(pics[PER],LV_OBJ_FLAG_CLICKABLE);
-    const char *text[]={"上张","下张","1x","播放","壁纸"};
-    for(int i=0;i<5;i++) media_button(view,text[i],4+91*i,406,86,48,i>=3?A:B,press,PREV+i);
-    zoom_btn=lv_obj_get_child(view,-3);
-    slide=lv_obj_get_child(view,-2);
+    theme_menu_bind(view,"prev",press,PREV);
+    theme_menu_bind(view,"next",press,NEXT);
+    zoom_btn=theme_menu_bind(view,"zoomValue",press,ZOOM);
+    slide=theme_menu_bind(view,"slideValue",press,SLIDE);
+    theme_menu_bind(view,"wall",press,SAVE);
     timer=lv_timer_create(tick,60,NULL);
 }
 void gallery_show(void)

@@ -12,3 +12,5 @@ lv_obj_t *theme_menu_item(lv_obj_t *root, const char *key);
 lv_obj_t *theme_menu_bind(lv_obj_t *root, const char *key, lv_event_cb_t click, int index);
 lv_obj_t *theme_button_label(lv_obj_t *button);
 void theme_menu_select(lv_obj_t *button, bool selected);
+
+void theme_menu_populate(lv_obj_t *root, theme_menu_id_t id, lv_event_cb_t close);

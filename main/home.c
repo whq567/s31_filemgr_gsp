@@ -163,6 +163,21 @@ static void tile_action_cb(lv_event_t *e)
     case THEME_HOME_ACTION_MUSIC:
         app_open(APP_MUSIC);
         break;
+    case THEME_HOME_ACTION_BOOKS:
+        app_open(APP_BOOKS);
+        break;
+    case THEME_HOME_ACTION_GALLERY:
+        app_open(APP_GALLERY);
+        break;
+    case THEME_HOME_ACTION_TRANSFER:
+        app_open(APP_TRANSFER);
+        break;
+    case THEME_HOME_ACTION_PET:
+        app_open(APP_PET);
+        break;
+    case THEME_HOME_ACTION_CLOCK:
+        lv_obj_set_tile_id(s_tv, s_page_count - 1, 0, LV_ANIM_OFF);
+        break;
     case THEME_HOME_ACTION_VIDEO:
         app_open(APP_VIDEO);
         break;
@@ -216,9 +231,15 @@ static bool add_tile_art(lv_obj_t *btn, const theme_home_tile_t *t)
         lv_mem_free(rgba);
         return false;
     }
+    /* Old four-tile themes store full-height PNGs, sometimes with baked-in
+     * captions. Sample whole rows into the shorter button instead of clipping. */
+    unsigned source_h = h;
+    lv_coord_t target = lv_obj_get_style_height(btn, LV_PART_MAIN);
+    if (target > 0 && (unsigned)target < h) h = target;
     for (unsigned i = 0; i < w*h; ++i) {
-        lv_color_t color = lv_color_make(rgba[4*i], rgba[4*i+1], rgba[4*i+2]);
-        uint8_t alpha = rgba[4*i+3];
+        unsigned src = ((i / w) * source_h / h) * w + i % w;
+        lv_color_t color = lv_color_make(rgba[4*src], rgba[4*src+1], rgba[4*src+2]);
+        uint8_t alpha = rgba[4*src+3];
         memcpy(rgba+3*i, &color, 2);
         rgba[3*i+2] = alpha;
     }
@@ -293,6 +314,33 @@ static lv_obj_t *create_home_tile(lv_obj_t *parent, const theme_home_tile_t *t)
     return btn;
 }
 
+static bool needs_reading_tile(const theme_home_t *home)
+{
+    for (int i = 0; i < home->tile_count; ++i)
+        if (home->tiles[i].action == THEME_HOME_ACTION_BOOKS && home->tiles[i].opacity > 0)
+            return false;
+    return true;
+}
+
+static bool legacy_grid(const theme_home_t *home)
+{
+    if (home->tile_count != 4 || !needs_reading_tile(home)) return false;
+    unsigned cells = 0;
+    for (int i = 0; i < 4; ++i) {
+        const theme_home_tile_t *t = &home->tiles[i];
+        if (t->page || t->w < 180 || t->w > 220 || t->h < 136 ||
+            t->y < 40 || (t->y > 80 && t->y < 210) || t->y > 260) return false;
+        cells |= 1u << ((t->x >= 220) + 2 * (t->y >= 210));
+    }
+    return cells == 15;
+}
+
+static const theme_home_tile_t reading_tile = {
+    .x = 12, .y = 356, .w = 436, .h = 76, .radius = 22, .opacity = 100,
+    .brightness = 100, .fill_color = 0x22534d, .text_color = 0xffffff,
+    .title = "阅读", .action = THEME_HOME_ACTION_BOOKS,
+};
+
 static void build_home_pages(const theme_home_t *home)
 {
     for (int p = 0; p < s_page_count; p++) {
@@ -304,6 +352,8 @@ static void build_home_pages(const theme_home_t *home)
         lv_obj_set_style_radius(page, 0, 0);
         lv_obj_set_style_pad_all(page, 0, 0);
 
+        bool compact = p == 0 && legacy_grid(home);
+        if (compact) create_home_tile(page, &reading_tile);
         home_tile_item_t items[THEME_HOME_MAX_TILES];
         int n = 0;
         for (int i = 0; i < home->tile_count; i++) {
@@ -315,6 +365,10 @@ static void build_home_pages(const theme_home_t *home)
                 break;
             }
             items[n].obj = create_home_tile(page, t);
+            if (compact) {
+                lv_obj_set_y(items[n].obj, t->y < 210 ? 52 : 204);
+                lv_obj_set_height(items[n].obj, 136);
+            }
             items[n].z = t->z;
             n++;
         }
@@ -414,12 +468,6 @@ static void media_open(lv_event_t *e)
     app_open((app_id_t)(intptr_t)lv_event_get_user_data(e));
 }
 
-static void open_books_cb(lv_event_t *event)
-{
-    (void)event;
-    app_open(APP_BOOKS);
-}
-
 static void open_pet_cb(lv_event_t *event)
 {
     (void)event;
@@ -468,15 +516,6 @@ void home_init(void)
     lv_obj_center(pet_label);
     lv_obj_add_event_cb(pet, open_pet_cb, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *books = lv_btn_create(bar);
-    lv_obj_set_size(books, 66, 34);
-    lv_obj_align(books, LV_ALIGN_LEFT_MID, 122, 0);
-    lv_obj_set_style_bg_color(books, lv_color_hex(0x22534d), 0);
-    lv_obj_t *books_label = lv_label_create(books);
-    lv_label_set_text(books_label, "图书");
-    lv_obj_center(books_label);
-    lv_obj_add_event_cb(books, open_books_cb, LV_EVENT_CLICKED, NULL);
-
     s_stat = lv_label_create(bar);
     lv_obj_set_style_text_font(s_stat, &lv_font_montserrat_16, 0);
     lv_label_set_text(s_stat, "");
@@ -502,8 +541,10 @@ void home_init(void)
     lv_obj_set_style_bg_opa(extras,LV_OPA_TRANSP,0);
     lv_obj_set_style_pad_all(extras,0,0);
     lv_obj_set_style_border_width(extras,0,0);
-    media_button(extras,"相册",30,120,192,202,0x305478,media_open,APP_GALLERY);
-    media_button(extras,"无线传输",238,120,192,202,0x17675f,media_open,APP_TRANSFER);
+    theme_menu_populate(extras, MENU_APPS, NULL);
+    theme_menu_bind(extras, "gallery", media_open, APP_GALLERY);
+    theme_menu_bind(extras, "transfer", media_open, APP_TRANSFER);
+    if (needs_reading_tile(home) && !legacy_grid(home)) create_home_tile(extras, &reading_tile);
     FILE *wp=fopen("/sdcard/config/gallery.rgb","rb");
     if(wp) {
         size_t size=460*460*2;

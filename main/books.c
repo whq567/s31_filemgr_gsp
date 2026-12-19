@@ -8,6 +8,8 @@
 #include "app_router.h"
 #include "desk_clock.h"
 #include "sensors.h"
+#include "settings.h"
+#include "theme_ui.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -26,8 +28,14 @@
 
 static const char *TAG = "books";
 
-LV_FONT_DECLARE(cjk_font_24);
+#include "books_font.h"
 static bool s_large_font;
+
+static const lv_font_t *books_body_font(void)
+{
+    return s_large_font ? &reader_large : &cjk_font_24;
+}
+
 static bool s_anchor_valid;
 static uint32_t s_anchor;
 // Page numbers use only 12 bits. Old bookmarks default to 24 px.
@@ -125,7 +133,7 @@ static lv_obj_t *s_error_layer;
 static lv_obj_t *s_error_label;
 static lv_obj_t *s_shelf_note;
 static lv_obj_t *s_shelf_msg;
-static lv_obj_t *s_shelf_list;
+static int visible[3];
 static lv_obj_t *s_reader_title;
 static lv_obj_t *s_page_label;
 static lv_obj_t *s_touch_layer;
@@ -524,12 +532,10 @@ static void books_apply_reader_style(void)
     }
     if (s_page_label) {
         lv_obj_set_pos(s_page_label, layout.body_x, layout.body_y);
-        lv_obj_set_size(s_page_label, layout.logical_w, layout.logical_h);
+        lv_obj_set_size(s_page_label, layout.body_w, layout.body_h);
         lv_obj_set_style_text_color(s_page_label, lv_color_hex(s_style.fg), 0);
         lv_obj_set_style_text_line_space(s_page_label, s_style.line_space, 0);
-        lv_obj_set_style_transform_pivot_x(s_page_label, 0, 0);
-        lv_obj_set_style_transform_pivot_y(s_page_label, 0, 0);
-        lv_obj_set_style_transform_zoom(s_page_label, layout.zoom, 0);
+        lv_obj_set_style_text_font(s_page_label, books_body_font(), 0);
     }
     if (s_status_bar) {
         if (s_style.status_bar) {
@@ -559,7 +565,7 @@ static void books_apply_reader_style(void)
         }
     }
     if (font_btn) {
-        lv_obj_t *label = lv_obj_get_child(font_btn, 0);
+        lv_obj_t *label = theme_button_label(font_btn);
         if (label) {
             books_set_label(label, s_large_font ? "字号-" : "字号+");
         }
@@ -703,21 +709,11 @@ static bool books_ui_build(void)
     lv_obj_set_size(s_shelf_view, 460, 460);
     lv_obj_clear_flag(s_shelf_view, LV_OBJ_FLAG_SCROLLABLE);
 
-    books_button(s_shelf_view, "主页", 12, 8, 84, 40, books_shelf_home_cb, NULL);
-    books_label(s_shelf_view, "图书", &cjk_font_24, 112, 8, 160, 40, C_TEXT);
-    books_button(s_shelf_view, "刷新", 364, 8, 84, 40, books_shelf_refresh_cb, NULL);
-    s_shelf_note = books_label(s_shelf_view, "", &cjk_font_24, 16, 54, 428, 30, C_MUTED);
-
-    s_shelf_list = lv_obj_create(s_shelf_view);
-    lv_obj_remove_style_all(s_shelf_list);
-    lv_obj_set_pos(s_shelf_list, 4, 88);
-    lv_obj_set_size(s_shelf_list, 452, 360);
-    lv_obj_set_style_bg_color(s_shelf_list, C_BG, 0);
-    lv_obj_set_style_bg_opa(s_shelf_list, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_shelf_list, 4, 0);
-    lv_obj_set_scroll_dir(s_shelf_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(s_shelf_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_clear_flag(s_shelf_list, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_CHAIN);
+    theme_menu_populate(s_shelf_view, MENU_SHELF, NULL);
+    theme_menu_bind(s_shelf_view, "close", books_shelf_home_cb, 0);
+    theme_menu_bind(s_shelf_view, "refresh", books_shelf_refresh_cb, 0);
+    s_shelf_note = theme_menu_item(s_shelf_view, "noteValue");
+    books_set_label(s_shelf_note, "");
     library_build();
 
     s_shelf_msg = books_label(s_shelf_view, "", &cjk_font_24, 30, 150, 400, 220, C_MUTED);
@@ -733,9 +729,6 @@ static bool books_ui_build(void)
     s_page_label = books_label(s_reader_view, "", &cjk_font_24, 20, 20, 420, 420, C_TEXT);
     lv_label_set_long_mode(s_page_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_line_space(s_page_label, BOOKS_UI_DEFAULT_LINE_SPACE, 0);
-    lv_obj_set_style_transform_pivot_x(s_page_label, 0, 0);
-    lv_obj_set_style_transform_pivot_y(s_page_label, 0, 0);
-    lv_obj_set_style_transform_zoom(s_page_label, BOOKS_UI_ZOOM_NONE, 0);
 
     s_status_bar = lv_obj_create(s_reader_view);
     lv_obj_remove_style_all(s_status_bar);
@@ -773,50 +766,27 @@ static bool books_ui_build(void)
     lv_obj_add_event_cb(s_menu_layer, books_menu_mask_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(s_menu_layer, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *menu_top = lv_obj_create(s_menu_layer);
-    lv_obj_remove_style_all(menu_top);
-    lv_obj_set_pos(menu_top, 10, 8);
-    lv_obj_set_size(menu_top, 440, 108);
-    lv_obj_set_style_bg_color(menu_top, C_CARD, 0);
-    lv_obj_set_style_bg_opa(menu_top, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(menu_top, C_BORDER, 0);
-    lv_obj_set_style_border_width(menu_top, 1, 0);
-    lv_obj_set_style_radius(menu_top, 14, 0);
-    lv_obj_clear_flag(menu_top, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(menu_top, LV_OBJ_FLAG_CLICKABLE);
-    s_menu_time = books_label(menu_top, "", &cjk_font_24, 14, 6, 64, 30, C_TEXT);
-    s_reader_title = books_label(menu_top, "图书", &cjk_font_24, 82, 8, 218, 30, C_TEXT);
+    theme_menu_populate(s_menu_layer, MENU_READER, books_menu_close_cb);
+    s_menu_time = theme_menu_item(s_menu_layer, "timeValue");
+    s_reader_title = theme_menu_item(s_menu_layer, "titleValue");
     lv_obj_set_style_text_align(s_reader_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_reader_title, LV_LABEL_LONG_DOT);
-    s_menu_battery = books_label(menu_top, "", &cjk_font_24, 304, 6, 122, 30, C_TEXT);
+    s_menu_battery = theme_menu_item(s_menu_layer, "batteryValue");
     lv_obj_set_style_text_align(s_menu_battery, LV_TEXT_ALIGN_RIGHT, 0);
-    s_menu_progress = books_label(menu_top, "", &cjk_font_24, 14, 38, 412, 30, C_TEXT);
-    s_menu_pages = books_label(menu_top, "", &cjk_font_24, 14, 70, 412, 30, C_TEXT);
+    s_menu_progress = theme_menu_item(s_menu_layer, "progressValue");
+    s_menu_pages = theme_menu_item(s_menu_layer, "pagesValue");
     lv_label_set_long_mode(s_menu_pages, LV_LABEL_LONG_DOT);
-
-    lv_obj_t *menu_bottom = lv_obj_create(s_menu_layer);
-    lv_obj_remove_style_all(menu_bottom);
-    lv_obj_set_pos(menu_bottom, 10, 246);
-    lv_obj_set_size(menu_bottom, 440, 206);
-    lv_obj_set_style_bg_color(menu_bottom, C_CARD, 0);
-    lv_obj_set_style_bg_opa(menu_bottom, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(menu_bottom, C_BORDER, 0);
-    lv_obj_set_style_border_width(menu_bottom, 1, 0);
-    lv_obj_set_style_radius(menu_bottom, 14, 0);
-    lv_obj_clear_flag(menu_bottom, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(menu_bottom, LV_OBJ_FLAG_CLICKABLE);
-    s_prev_btn = books_button(menu_bottom, "上一页", 8, 8, 100, 40, books_prev_cb, NULL);
-    books_button(menu_bottom, "目录", 116, 8, 100, 40, toc_show, NULL);
-    font_btn = books_button(menu_bottom, "字号+", 224, 8, 100, 40, font_change, NULL);
-    s_next_btn = books_button(menu_bottom, "下一页", 332, 8, 100, 40, books_next_cb, NULL);
-    books_button(menu_bottom, "书架", 8, 56, 100, 40, books_reader_shelf_cb, NULL);
-    books_button(menu_bottom, "主页", 116, 56, 100, 40, books_reader_home_cb, NULL);
-    books_button(menu_bottom, "外观", 224, 56, 100, 40, books_appearance_open_cb, NULL);
-    books_button(menu_bottom, "关闭", 332, 56, 100, 40, books_menu_close_cb, NULL);
-    books_button(menu_bottom, "书签", 8, 104, 132, 42, library_tools, NULL);
-    books_button(menu_bottom, "章节搜索", 148, 104, 140, 42, library_tools, (void*)1);
-    books_button(menu_bottom, "全文搜索", 296, 104, 136, 42, library_tools, (void*)2);
-    auto_btn=books_button(menu_bottom,"自动翻页 · 关",8,154,424,44,auto_change,NULL);
+    s_prev_btn = theme_menu_bind(s_menu_layer, "prev", books_prev_cb, 0);
+    theme_menu_bind(s_menu_layer, "toc", toc_show, 0);
+    font_btn = theme_menu_bind(s_menu_layer, "fontValue", font_change, 0);
+    s_next_btn = theme_menu_bind(s_menu_layer, "next", books_next_cb, 0);
+    theme_menu_bind(s_menu_layer, "shelf", books_reader_shelf_cb, 0);
+    theme_menu_bind(s_menu_layer, "home", books_reader_home_cb, 0);
+    theme_menu_bind(s_menu_layer, "appearance", books_appearance_open_cb, 0);
+    theme_menu_bind(s_menu_layer, "marks", library_tools, 0);
+    theme_menu_bind(s_menu_layer, "chapter", library_tools, 1);
+    theme_menu_bind(s_menu_layer, "search", library_tools, 2);
+    auto_btn = theme_menu_bind(s_menu_layer, "autoValue", auto_change, 0);
 
     books_appearance_build();
     toc_build();
@@ -1126,7 +1096,7 @@ static void books_clear_chapter_state(void)
 static void books_release_reader_memory(void)
 {
     auto_mode=0;
-    if(auto_btn) books_set_label(lv_obj_get_child(auto_btn,0),"自动翻页 · 关");
+    if(auto_btn) books_set_label(theme_button_label(auto_btn),"自动翻页 · 关");
     books_clear_chapter_state();
     s_chapter_count = 0;
     s_chapter_idx = -1;
@@ -1150,7 +1120,7 @@ static void books_set_page_message(const char *text)
 static lv_coord_t books_body_width(void)
 {
     books_ui_layout_t layout = books_ui_layout_compute(&s_style, s_large_font);
-    return (lv_coord_t)layout.logical_w;
+    return (lv_coord_t)layout.body_w;
 }
 
 static void books_render_page(void)
@@ -1184,7 +1154,7 @@ static void books_render_page(void)
     while (*lp && lines < limit) {
         if(book_image_index(lp)>=0) break;
         lv_coord_t width = 0;
-        uint32_t n = _lv_txt_get_next_line(lp, &cjk_font_24, 0, books_body_width(),
+        uint32_t n = _lv_txt_get_next_line(lp, books_body_font(), 0, books_body_width(),
                                            &width, LV_TEXT_FLAG_NONE);
         if (!n) {
             break;
@@ -1356,7 +1326,7 @@ static void books_paginate_step(void)
                 break;
             }
             lv_coord_t width = 0;
-            uint32_t n = _lv_txt_get_next_line(lp, &cjk_font_24, 0, books_body_width(),
+            uint32_t n = _lv_txt_get_next_line(lp, books_body_font(), 0, books_body_width(),
                                                &width, LV_TEXT_FLAG_NONE);
             if (!n) {
                 break;
@@ -1701,7 +1671,7 @@ static void auto_change(lv_event_t *e)
 {
     auto_mode=e?(auto_mode+1)%(sizeof(auto_seconds)/sizeof(auto_seconds[0])):0;
     auto_since=lv_tick_get();
-    lv_obj_t *label=lv_obj_get_child(auto_btn,0);
+    lv_obj_t *label=theme_button_label(auto_btn);
     if(auto_mode) lv_label_set_text_fmt(label,"自动翻页 · %u 秒",auto_seconds[auto_mode]);
     else books_set_label(label,"自动翻页 · 关");
 }
@@ -1757,7 +1727,7 @@ static void books_menu_close_cb(lv_event_t *e)
 
 static bool books_touch_blocked(void)
 {
-    if(library_visible()) return true;
+    if (settings_overlay_active() || library_visible()) return true;
     if (s_menu_open) {
         return true;
     }
@@ -1807,7 +1777,9 @@ static void books_touch_cb(lv_event_t *e)
         } else if (action == BOOKS_UI_ACTION_NEXT) {
             books_turn_next();
         } else if (action == BOOKS_UI_ACTION_MENU) {
-            books_menu_set(!s_menu_open);
+            books_menu_set(true);
+        } else if (action == BOOKS_UI_ACTION_QUICK) {
+            app_open(APP_QUICK);
         }
     } else if (code == LV_EVENT_PRESS_LOST) {
         books_ui_touch_cancel(&s_touch);
@@ -1860,7 +1832,6 @@ static void books_handle_result(books_result_t *r)
             r->shelf = NULL;
             s_shelf_error = false;
             books_shelf_refresh_rows();
-            lv_obj_scroll_to_y(s_shelf_list, 0, LV_ANIM_OFF);
         } else {
             s_shelf_error = true;
             if (r->err != BOOK_OK) {
@@ -2178,8 +2149,9 @@ static void books_shelf_row_cb(lv_event_t *e)
     if (s_busy || !s_shelf) {
         return;
     }
-    lv_obj_t *row = lv_event_get_target(e);
-    int index = (int)(intptr_t)lv_obj_get_user_data(row);
+    int slot = (int)(intptr_t)lv_event_get_user_data(e);
+    if (slot < 0 || slot >= 3) return;
+    int index = visible[slot];
     if (index < 0 || index >= s_shelf->count) {
         return;
     }

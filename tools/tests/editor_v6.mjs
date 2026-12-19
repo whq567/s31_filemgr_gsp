@@ -37,7 +37,7 @@ async function exercise() {
     const json=await api.generateExportJson();
     const colored=JSON.parse(json);
     if (id==="aurora") presetFixture=colored;
-    check(colored.version===7 && Object.keys(colored.pages).length===7,id+" export");
+    check(colored.version===7 && Object.keys(colored.pages).length===13,id+" export");
     check(colored.pages.music.elements.background.fill.image.startsWith("data:image/jpeg"),id+" background");
     check(colored.pages.music.elements.background.fill.image!==base.pages.music.elements.background.fill.image,id+" unique style");
     for (const [page,d] of Object.entries(base.pages)) {
@@ -50,9 +50,35 @@ async function exercise() {
     click("#presetUndo");
     check(await api.generateExportJson()===defaults,id+" undo");
   }
+  for(const pg of ["apps","shelf","readerMenu","gallery","viewer","transfer"]) {
+    check(base.pages[pg].elements,"application page "+pg);
+  }
+  click("#openReaderStyle");
+  check($("readerStyle").open && !$("saveBookStyle").disabled,"reader dialog");
+  change("bookFg","#0d1117","input");
+  check($("saveBookStyle").disabled,"reader contrast");
+  change("bookFg","#e6edf3","input");
+  const saveURL=URL.createObjectURL,saveClick=HTMLAnchorElement.prototype.click;
+  let cfg;
+  URL.createObjectURL=b=>{cfg=b;return "blob:test"};
+  HTMLAnchorElement.prototype.click=()=>{};
+  click("#saveBookStyle");
+  URL.createObjectURL=saveURL;HTMLAnchorElement.prototype.click=saveClick;
+  const cfgText=await cfg.text();
+  check(cfgText.includes("crc=BE1147AE") && cfgText.endsWith("status=0\n"),"reader file");
+  const dtBook=new DataTransfer();
+  dtBook.items.add(new File([cfg],"books_reader.cfg"));
+  change("bookMargin",39,"input");
+  $("bookFile").files=dtBook.files;
+  await $("bookFile").onchange({target:$("bookFile")});
+  check($("bookMargin").value==="20","reader import");
+  click("#closeBookStyle");
+  const original=structuredClone(base);
+  for(const k of ["apps","shelf","readerMenu","gallery","viewer","transfer"]) delete original.pages[k];
+  check(api.sanitizeImportedTheme(original).state.readerMenu.elements.fontValue.h===59,"legacy app defaults");
   check(base.version===7,"schema");
-  check(Object.keys(base.pages).length===7,"tabs");
-  check(base.pages.home.pageCount===1 && Object.keys(base.pages.home.elements).length===4,"home");
+  check(Object.keys(base.pages).length===13,"tabs");
+  check(base.pages.home.pageCount===1 && Object.keys(base.pages.home.elements).length===5 && base.pages.home.elements.home_tile_5.action.id==="books","home");
   for(const [pg,page] of Object.entries(base.pages)) {
     tab(pg);
     for(const [id,el] of Object.entries(page.elements)) {
@@ -143,7 +169,7 @@ async function exercise() {
     for (const [id,e] of Object.entries(p.elements)) {
       check(e.brightness===(e.kind==="tap"?100:e.kind==="custom"?120:142),pg+"."+id+" roundtrip");
     }
-    if(p.elements.close) {
+    if(["quick","settings","musicMenu","videoMenu"].includes(pg)) {
       const b=p.elements.close;
       check(b.caption==="收起菜单" && b.x===325 && b.radius===8 && b.textColor==="#eeeeee" && b.fill.color==="#7196ab" && b.opacity===78,pg+" button "+JSON.stringify(b));
     }
@@ -171,7 +197,7 @@ async function exercise() {
   old.pages.home.pageCount=2;
   ["wifi","bluetooth","rescan","about"].forEach((id,i)=>{
     const t=structuredClone(old.pages.home.elements["home_tile_"+(i+1)]);
-    t.page=1;t.action.id=id;t.title=["无线网络","蓝牙","重新扫描","关于"][i];t.z=50+i*10;
+    t.y=i<2?60:236;t.h=160;t.page=1;t.action.id=id;t.title=["无线网络","蓝牙","重新扫描","关于"][i];t.z=50+i*10;
     t.fill.color=["#1f6feb","#bf8700","#1f883d","#6e7681"][i];
     old.pages.home.elements["home_tile_"+(i+5)]=t;
   });
