@@ -9,10 +9,12 @@ import zlib
 
 
 DEFAULTS = dict(brightness=80, volume=100, music_loop=0, video_max_h=480,
-                video_fit=0, video_loop=0, last_music="", last_music_pos=0, video_history="")
+                video_fit=0, video_loop=0, last_music="", last_music_pos=0, video_history="",
+                auto_light=0, clock_idle=60, pet_rec_sec=15)
 RANGES = dict(brightness=range(101), volume=range(101), music_loop=range(3),
               video_max_h=(240, 360, 480, 720), video_fit=range(2), video_loop=range(2),
-              last_music_pos=range(2**31))
+              last_music_pos=range(2**31), auto_light=range(2),
+              clock_idle=(0, 30, 60, 120, 300), pet_rec_sec=(5, 10, 15, 30, 60))
 HEADER = b"#APP_CFG v1\n"
 
 
@@ -108,6 +110,10 @@ def main():
         if not isinstance(doc, dict) or doc.get("version") != 1 or "settings" not in doc:
             cli.error("无法识别备份版本")
         values = doc["settings"]
+        newer = {"auto_light", "clock_idle", "pet_rec_sec"}
+        if isinstance(values, dict) and values.keys() == DEFAULTS.keys() - newer:
+            current = parse(path.read_bytes()) if path.exists() else DEFAULTS
+            values.update({k: current[k] for k in newer})
     backup = save(path, values)
     if backup:
         print("原文件备份", backup)

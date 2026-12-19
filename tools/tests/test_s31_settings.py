@@ -37,10 +37,26 @@ class CardSettings(unittest.TestCase):
 
     def test_crc(self):
         raw = cfg.encode(cfg.DEFAULTS)
-        self.assertTrue(raw.endswith(b"#CRC32=A16EF3B9\n"))
+        self.assertTrue(raw.endswith(b"#CRC32=75B4353D\n"))
+        for k,v in [("auto_light",2),("pet_rec_sec",7),("clock_idle",12)]:
+            self.assertRaises(ValueError, cfg.encode, cfg.DEFAULTS | {k:v})
         self.assertRaises(ValueError, cfg.parse, raw.replace(b"brightness=80", b"brightness=90"))
         full = cfg.DEFAULTS | {"video_history": "adeffed12345678900000010000002" * 24}
         self.assertEqual(cfg.parse(cfg.encode(full)), full)
+
+    def test_legacy_backup_keeps_new_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config/settings.txt"
+            newer = dict(clock_idle=300, auto_light=1, pet_rec_sec=60)
+            cfg.save(config, cfg.DEFAULTS | newer)
+            old = {k: v for k, v in cfg.DEFAULTS.items() if k not in newer}
+            old["volume"] = 52
+            backup = root / "legacy.json"
+            backup.write_text(json.dumps(dict(version=1, settings=old)), encoding="utf8")
+            subprocess.run([sys.executable, "-B", cfg.__file__, "import", root, backup],
+                           check=True, capture_output=True)
+            self.assertEqual(cfg.parse(config.read_bytes()), old | newer)
 
 
 if __name__ == "__main__":
