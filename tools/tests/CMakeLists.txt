@@ -4,12 +4,12 @@ enable_testing()
 get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(LV "${ROOT}/managed_components/lvgl__lvgl")
 file(GLOB_RECURSE LV_SOURCES "${LV}/src/*.c")
-add_executable(theme_test theme_v6.c ${ROOT}/main/theme_ui.c ${ROOT}/main/cjk_font_24.c ${LV_SOURCES})
+add_executable(theme_test theme_v6.c ${ROOT}/main/theme_ui.c ${ROOT}/main/cjk_font_24.c ${ROOT}/main/symbol_font_24.c ${LV_SOURCES})
 target_sources(theme_test PRIVATE ${ROOT}/main/dial_math.c ${ROOT}/main/dial_face.c ${ROOT}/main/desk_clock.c)
 target_sources(theme_test PRIVATE ${ROOT}/main/app_resource.c ${ROOT}/main/prompt_store.c ${ROOT}/main/sensor_ui.c)
 set_source_files_properties(${ROOT}/main/app_resource.c PROPERTIES COMPILE_DEFINITIONS "RESOURCE_ROOT=\".\"")
 target_include_directories(theme_test PRIVATE host ${ROOT}/main ${ROOT}/build ${LV})
-target_compile_definitions(theme_test PRIVATE HOST_LVGL LV_CONF_SKIP LV_KCONFIG_IGNORE LV_USE_USER_DATA=1 LV_COLOR_16_SWAP=1 LV_MEM_CUSTOM=1 LV_FONT_FMT_TXT_LARGE=1 LV_USE_LARGE_COORD=1 LV_USE_PNG=1)
+target_compile_definitions(theme_test PRIVATE HOST_LVGL LV_CONF_SKIP LV_KCONFIG_IGNORE LV_USE_USER_DATA=1 LV_COLOR_16_SWAP=1 LV_MEM_CUSTOM=1 LV_FONT_FMT_TXT_LARGE=1 LV_USE_LARGE_COORD=1 LV_USE_PNG=1 LV_FONT_MONTSERRAT_16=1)
 
 add_executable(media_test media_test.c ${LV_SOURCES})
 target_include_directories(media_test PRIVATE host ${ROOT}/main ${LV})
@@ -47,3 +47,14 @@ target_compile_definitions(book_core_test PRIVATE BOOK_HOST_TEST)
 target_compile_options(book_core_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(book_core_test PRIVATE ZLIB::ZLIB)
 add_test(NAME book_core_test COMMAND book_core_test WORKING_DIRECTORY ${ROOT})
+
+add_executable(symbol_font_test symbol_font_test.c ${ROOT}/main/symbol_font_24.c
+               ${ROOT}/main/cjk_font_24.c ${LV_SOURCES})
+target_include_directories(symbol_font_test PRIVATE host ${ROOT}/main ${ROOT}/build ${LV})
+target_compile_definitions(symbol_font_test PRIVATE LV_CONF_SKIP LV_KCONFIG_IGNORE
+                           LV_USE_USER_DATA=1 LV_COLOR_16_SWAP=1 LV_MEM_CUSTOM=1
+                           LV_FONT_FMT_TXT_LARGE=1 LV_USE_LARGE_COORD=1 LV_USE_PNG=1
+                           LV_FONT_MONTSERRAT_16=1)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/symbol_font_test.c
+                            PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-UNDEBUG")
+add_test(NAME symbol_font_test COMMAND symbol_font_test WORKING_DIRECTORY ${ROOT})
