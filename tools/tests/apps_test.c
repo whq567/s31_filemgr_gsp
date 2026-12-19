@@ -22,6 +22,8 @@ PAGE(APP_HOME, home_show, home_hide)
 PAGE(APP_FILES, filemgr_show, filemgr_hide)
 PAGE(APP_PET, pet_open, pet_hide)
 PAGE(APP_BOOKS, books_show, books_hide)
+PAGE(APP_GALLERY, gallery_show, gallery_hide)
+PAGE(APP_TRANSFER, transfer_show, transfer_hide)
 
 void music_ui_show(void)
 {
@@ -106,7 +108,7 @@ int main(void)
     assert(apps_start() && shown == APP_HOME);
     assert(!app_open(APP_PET) && shown == APP_HOME);
     ready = true;
-    const app_id_t destinations[] = {APP_VIDEO, APP_FILES, APP_MUSIC, APP_BOOKS};
+    const app_id_t destinations[] = {APP_VIDEO, APP_FILES, APP_MUSIC, APP_BOOKS, APP_GALLERY, APP_TRANSFER};
     for (unsigned i = 0; i < sizeof(destinations)/sizeof(destinations[0]); i++) {
         assert(app_open(APP_PET) && shown == APP_PET);
         assert(app_open(destinations[i]) && shown == destinations[i]);

@@ -7,6 +7,7 @@
 #include "video_ui.h"
 #include "pet.h"
 #include "books.h"
+#include "media_apps.h"
 
 /* Every entry into the video app passes through app_open(); stop background
  * music before the video list can appear, but keep its saved resume point. */
@@ -23,6 +24,8 @@ static const app_entry_t builtin[APP_COUNT] = {
     [APP_VIDEO]    = {"视频", false, NULL, video_app_show, video_ui_hide},
     [APP_PET]      = {"桌宠", false, pet_prepare, pet_open, pet_hide},
     [APP_BOOKS]    = {"图书", false, NULL, books_show, books_hide},
+    [APP_GALLERY]  = {"相册", false, NULL, gallery_show, gallery_hide},
+    [APP_TRANSFER] = {"无线传输", false, NULL, transfer_show, transfer_hide},
     [APP_SETTINGS] = {"设置", true, NULL, settings_open_system, NULL},
     [APP_WIFI]     = {"Wi-Fi", true, NULL, settings_open_wifi, NULL},
     [APP_BT]       = {"蓝牙", true, NULL, settings_open_bt, NULL},

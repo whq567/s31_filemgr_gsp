@@ -19,6 +19,7 @@
 
 #include "lvgl.h"
 #include "home.h"
+#include "media_panel.h"
 #include "perf_monitor.h"
 #include "sys_diag.h"
 #include "app_router.h"
@@ -44,8 +45,8 @@ LV_FONT_DECLARE(cjk_font_24);
 static lv_obj_t *s_home = NULL;
 static lv_obj_t *s_stat = NULL;
 static lv_obj_t *s_tv = NULL;
-static lv_obj_t *s_page_objs[THEME_HOME_MAX_PAGES+1];
-static lv_obj_t *s_dots[THEME_HOME_MAX_PAGES+1];
+static lv_obj_t *s_page_objs[THEME_HOME_MAX_PAGES+2];
+static lv_obj_t *s_dots[THEME_HOME_MAX_PAGES+2];
 static int s_page_count = 0;
 static int s_dot_count = 0;
 
@@ -388,6 +389,31 @@ static void build_page_dots(void)
     update_dots(0);
 }
 
+static lv_obj_t *wall;
+static lv_img_dsc_t background;
+void home_wallpaper(void *pixels)
+{
+    if(wall) {
+        lv_img_cache_invalidate_src(&background);
+        lv_obj_del(wall);
+        wall=NULL;
+        free((void*)background.data);
+        background.data=NULL;
+    }
+    if(!pixels) return;
+    background=(lv_img_dsc_t){.header.cf=LV_IMG_CF_TRUE_COLOR,.header.w=460,.header.h=460,
+        .data_size=460*460*2,.data=pixels};
+    wall=lv_img_create(s_home);
+    lv_img_set_src(wall,&background);
+    lv_obj_clear_flag(wall,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_move_background(wall);
+}
+
+static void media_open(lv_event_t *e)
+{
+    app_open((app_id_t)(intptr_t)lv_event_get_user_data(e));
+}
+
 static void open_books_cb(lv_event_t *event)
 {
     (void)event;
@@ -470,6 +496,22 @@ void home_init(void)
     lv_obj_move_background(s_tv);   /* 置于状态栏之下 */
 
     build_home_pages(home);
+    lv_obj_t *extras=lv_tileview_add_tile(s_tv,s_page_count,0,LV_DIR_HOR);
+    s_page_objs[s_page_count++]=extras;
+    lv_obj_clear_flag(extras,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(extras,LV_OPA_TRANSP,0);
+    lv_obj_set_style_pad_all(extras,0,0);
+    lv_obj_set_style_border_width(extras,0,0);
+    media_button(extras,"相册",30,120,192,202,0x305478,media_open,APP_GALLERY);
+    media_button(extras,"无线传输",238,120,192,202,0x17675f,media_open,APP_TRANSFER);
+    FILE *wp=fopen("/sdcard/config/gallery.rgb","rb");
+    if(wp) {
+        size_t size=460*460*2;
+        void *data=heap_caps_malloc(size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(data && fread(data,1,size,wp)==size && fgetc(wp)==EOF) home_wallpaper(data);
+        else free(data);
+        fclose(wp);
+    }
     lv_obj_t *clock_page = lv_tileview_add_tile(s_tv, (uint8_t)s_page_count, 0, LV_DIR_LEFT);
     s_page_objs[s_page_count++] = clock_page;
     desk_clock_init(s_home, bar, s_tv, clock_page);

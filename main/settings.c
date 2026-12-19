@@ -1718,7 +1718,7 @@ static void pull_timer_cb(lv_timer_t *t)
 
     // A diagonal page swipe must not also open a system panel. Keep
     // tracking the press until release even if it closes the reader.
-    if (app_current() == APP_BOOKS && books_reading()) {
+    if ((app_current() == APP_BOOKS && books_reading()) || app_current() == APP_GALLERY) {
         s_track = s_track_up = false;
         s_pressed = pressed;
         return;

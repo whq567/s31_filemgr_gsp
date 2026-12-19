@@ -1,4 +1,7 @@
 #pragma once
+#include <stdbool.h>
+// Takes ownership of a 460 by 460 pixel RGB565 canvas, or NULL to reset.
+void home_wallpaper(void *pixels);
 
 #ifdef __cplusplus
 extern "C" {
