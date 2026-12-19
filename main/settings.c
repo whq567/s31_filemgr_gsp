@@ -29,6 +29,7 @@
 #include "nvs_flash.h"
 #include "sys_diag.h"
 #include "app_router.h"
+#include "books.h"
 #include "sensor_ui.h"
 #include "desk_clock.h"
 #include "nvs.h"
@@ -1715,6 +1716,13 @@ static void pull_timer_cb(lv_timer_t *t)
     lv_indev_get_point(s_indev, &p);
     bool pressed = (s_indev->proc.state == LV_INDEV_STATE_PRESSED);
 
+    // A diagonal page swipe must not also open a system panel. Keep
+    // tracking the press until release even if it closes the reader.
+    if (app_current() == APP_BOOKS && books_reading()) {
+        s_track = s_track_up = false;
+        s_pressed = pressed;
+        return;
+    }
     if (pressed && !s_pressed) {
         s_start_y = p.y;
         s_track = (p.y < PULL_ZONE_Y) && !s_wifi_page && !s_bt_page && !s_input;

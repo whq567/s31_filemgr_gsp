@@ -3163,7 +3163,8 @@ const book_progress_entry_t *book_progress_find(const book_progress_set_t *set, 
     return NULL;
 }
 
-void book_progress_update(book_progress_set_t *set, const char *path, unsigned chapter, unsigned page)
+static void bk_progress_update(book_progress_set_t *set, const char *path,
+                               unsigned chapter, unsigned page, uint32_t anchor)
 {
     if (!set || !bk_progress_path_ok(path)) {
         return;
@@ -3180,6 +3181,7 @@ void book_progress_update(book_progress_set_t *set, const char *path, unsigned c
     snprintf(e.path, sizeof(e.path), "%s", path);
     e.chapter = (uint16_t)(chapter < BOOK_MAX_CHAPTERS ? chapter : 0);
     e.page = (uint16_t)(page > 0xFFFFu ? 0xFFFFu : page);
+    e.anchor = anchor;
     if (idx < 0) {
         if (set->count < BOOK_PROGRESS_MAX) {
             memmove(&set->entries[1], &set->entries[0],
@@ -3196,9 +3198,20 @@ void book_progress_update(book_progress_set_t *set, const char *path, unsigned c
     set->entries[0] = e;
 }
 
+void book_progress_update(book_progress_set_t *set, const char *path, unsigned chapter, unsigned page)
+{
+    bk_progress_update(set, path, chapter, page, BOOK_PROGRESS_NO_ANCHOR);
+}
+
+void book_progress_update_anchor(book_progress_set_t *set, const char *path, unsigned chapter,
+                                 unsigned page, uint32_t anchor)
+{
+    bk_progress_update(set, path, chapter, page, anchor);
+}
+
 static bool bk_parse_uint_field(const char *s, size_t n, unsigned *out)
 {
-    if (!n || n > 6) {
+    if (!n || n > 10) {
         return false;
     }
     unsigned v = 0;
@@ -3206,7 +3219,11 @@ static bool bk_parse_uint_field(const char *s, size_t n, unsigned *out)
         if (s[i] < '0' || s[i] > '9') {
             return false;
         }
-        v = v * 10u + (unsigned)(s[i] - '0');
+        unsigned digit = (unsigned)(s[i] - '0');
+        if (v > (UINT_MAX - digit) / 10u) {
+            return false;
+        }
+        v = v * 10u + digit;
     }
     *out = v;
     return true;
@@ -3241,7 +3258,12 @@ book_err_t book_progress_load(const char *file, book_progress_set_t *set)
     while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) {
         line[--l] = 0;
     }
-    if (strcmp(line, "#BOOK_PROGRESS 1") != 0) {
+    int version = 0;
+    if (strcmp(line, "#BOOK_PROGRESS 1") == 0) {
+        version = 1;
+    } else if (strcmp(line, "#BOOK_PROGRESS 2") == 0) {
+        version = 2;
+    } else {
         fclose(fp);
         return BOOK_ERR_FORMAT;
     }
@@ -3255,18 +3277,34 @@ book_err_t book_progress_load(const char *file, book_progress_set_t *set)
         }
         char *tab1 = strchr(line, '\t');
         char *tab2 = tab1 ? strchr(tab1 + 1, '\t') : NULL;
-        if (!tab1 || !tab2 || strchr(tab2 + 1, '\t')) {
+        if (!tab1 || !tab2) {
+            continue;
+        }
+        char *tab3 = strchr(tab2 + 1, '\t');
+        if (version == 1) {
+            if (tab3) {
+                continue;
+            }
+        } else if (!tab3 || strchr(tab3 + 1, '\t')) {
             continue;
         }
         size_t path_len = (size_t)(tab1 - line);
         if (!path_len || path_len >= BOOK_PATH_MAX) {
             continue;
         }
-        unsigned chapter = 0, page = 0;
+        unsigned chapter = 0, page = 0, anchor_u = 0;
+        size_t page_len = tab3 ? (size_t)(tab3 - (tab2 + 1)) : strlen(tab2 + 1);
         if (!bk_parse_uint_field(tab1 + 1, (size_t)(tab2 - tab1 - 1), &chapter) ||
-            !bk_parse_uint_field(tab2 + 1, strlen(tab2 + 1), &page) ||
+            !bk_parse_uint_field(tab2 + 1, page_len, &page) ||
             chapter >= BOOK_MAX_CHAPTERS) {
             continue;
+        }
+        uint32_t anchor = BOOK_PROGRESS_NO_ANCHOR;
+        if (version == 2) {
+            if (!bk_parse_uint_field(tab3 + 1, strlen(tab3 + 1), &anchor_u)) {
+                continue;
+            }
+            anchor = (uint32_t)anchor_u;
         }
         if (set->count >= BOOK_PROGRESS_MAX) {
             continue;
@@ -3277,6 +3315,7 @@ book_err_t book_progress_load(const char *file, book_progress_set_t *set)
         e->path[path_len] = 0;
         e->chapter = (uint16_t)chapter;
         e->page = (uint16_t)(page > 0xFFFFu ? 0xFFFFu : page);
+        e->anchor = anchor;
         set->count++;
     }
     fclose(fp);
@@ -3297,15 +3336,15 @@ book_err_t book_progress_save(const char *file, const book_progress_set_t *set)
     if (!fp) {
         return BOOK_ERR_IO;
     }
-    bool ok = fprintf(fp, "#BOOK_PROGRESS 1\n") >= 0;
+    bool ok = fprintf(fp, "#BOOK_PROGRESS 2\n") >= 0;
     for (int i = 0; ok && i < set->count; i++) {
         const book_progress_entry_t *e = &set->entries[i];
         if (!bk_progress_path_ok(e->path)) {
             ok = false;
             break;
         }
-        if (fprintf(fp, "%s\t%u\t%u\n", e->path, (unsigned)e->chapter,
-                    (unsigned)e->page) < 0) {
+        if (fprintf(fp, "%s\t%u\t%u\t%u\n", e->path, (unsigned)e->chapter,
+                    (unsigned)e->page, (unsigned)e->anchor) < 0) {
             ok = false;
         }
     }

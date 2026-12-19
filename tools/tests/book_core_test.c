@@ -1015,6 +1015,7 @@ static void test_progress(void)
     assert(b->count == 2);
     const book_progress_entry_t *e = book_progress_find(b, "/sdcard/two.txt");
     assert(e && e->chapter == 0 && e->page == 4);
+    assert(e->anchor == BOOK_PROGRESS_NO_ANCHOR);
     book_progress_update(a, "/sdcard/one.epub", 2, 33);
     assert(a->count == 2);
     assert(strcmp(a->entries[0].path, "/sdcard/one.epub") == 0);
@@ -1023,6 +1024,36 @@ static void test_progress(void)
     assert(book_progress_load(path, b) == BOOK_OK);
     e = book_progress_find(b, "/sdcard/one.epub");
     assert(e && e->chapter == 2 && e->page == 33);
+    assert(e->anchor == BOOK_PROGRESS_NO_ANCHOR);
+
+    book_progress_update_anchor(a, "/sdcard/one.epub", 3, 44, 12345u);
+    assert(a->count == 2);
+    assert(a->entries[0].anchor == 12345u);
+    assert(book_progress_save(path, a) == BOOK_OK);
+    book_progress_clear(b);
+    assert(book_progress_load(path, b) == BOOK_OK);
+    e = book_progress_find(b, "/sdcard/one.epub");
+    assert(e && e->chapter == 3 && e->page == 44 && e->anchor == 12345u);
+    book_progress_update_anchor(a, "/sdcard/two.txt", 0, 4, 0u);
+    assert(a->entries[0].anchor == 0u);
+    assert(book_progress_save(path, a) == BOOK_OK);
+    book_progress_clear(b);
+    assert(book_progress_load(path, b) == BOOK_OK);
+    e = book_progress_find(b, "/sdcard/two.txt");
+    assert(e && e->anchor == 0u);
+
+    char legacy[256];
+    snprintf(legacy, sizeof(legacy), TEST_ROOT "/progress_v1.txt");
+    FILE *legacy_fp = fopen(legacy, "wb");
+    assert(legacy_fp);
+    assert(fputs("#BOOK_PROGRESS 1\n", legacy_fp) >= 0);
+    assert(fputs("/sdcard/legacy.epub\t1\t20\n", legacy_fp) >= 0);
+    assert(fclose(legacy_fp) == 0);
+    book_progress_clear(b);
+    assert(book_progress_load(legacy, b) == BOOK_OK);
+    e = book_progress_find(b, "/sdcard/legacy.epub");
+    assert(e && e->chapter == 1 && e->page == 20);
+    assert(e->anchor == BOOK_PROGRESS_NO_ANCHOR);
     free(a);
     free(b);
 }
@@ -1102,6 +1133,7 @@ static void test_big_epub(const char *path, bool use_ncx)
     assert(b->count == 2);
     e = book_progress_find(b, path);
     assert(e && e->chapter == BIG_CHAPTERS - 1 && e->page == 4321);
+    assert(e->anchor == BOOK_PROGRESS_NO_ANCHOR);
     e = book_progress_find(b, "/sdcard/later.epub");
     assert(e && e->chapter == 10000 && e->page == 12);
     free(a);

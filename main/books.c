@@ -4,7 +4,10 @@
  */
 #include "books.h"
 #include "book_core.h"
+#include "books_ui.h"
 #include "app_router.h"
+#include "desk_clock.h"
+#include "sensors.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -26,6 +29,7 @@ static const char *TAG = "books";
 
 LV_FONT_DECLARE(cjk_font_24);
 static bool s_large_font;
+static bool s_anchor_valid;
 static uint32_t s_anchor;
 // Page numbers use only 12 bits. Old bookmarks default to 24 px.
 #define LARGE_PAGE_FLAG 0x8000u
@@ -38,15 +42,39 @@ static void toc_show(lv_event_t *e);
 static void toc_build(void);
 static void font_change(lv_event_t *e);
 
+static void books_touch_cb(lv_event_t *e);
+static void books_menu_mask_cb(lv_event_t *e);
+static void books_menu_close_cb(lv_event_t *e);
+static void books_appearance_open_cb(lv_event_t *e);
+static void books_appearance_back_cb(lv_event_t *e);
+static void books_preset_cb(lv_event_t *e);
+static void books_bg_swatch_cb(lv_event_t *e);
+static void books_fg_swatch_cb(lv_event_t *e);
+static void books_line_dec_cb(lv_event_t *e);
+static void books_line_inc_cb(lv_event_t *e);
+static void books_margin_dec_cb(lv_event_t *e);
+static void books_margin_inc_cb(lv_event_t *e);
+static void books_status_toggle_cb(lv_event_t *e);
+static void books_style_apply_msg(const char *text, bool error);
+static void books_refresh_clock_battery(void);
+static void books_update_reader_ui(void);
+static void books_menu_set(bool open);
+static void books_hide_reader_overlays(void);
+static void books_apply_reader_style(void);
+static void books_font_set(bool large);
+static void books_turn_prev(void);
+static void books_turn_next(void);
+static bool books_style_set(const books_ui_style_t *next);
+static bool books_style_save(void);
+static void books_style_load(void);
+static void books_appearance_build(void);
+static void books_appearance_refresh(void);
+
 #define BOOKS_ROOT "/sdcard"
 #define BOOKS_PROGRESS_FILE "/sdcard/config/books_progress.txt"
+#define BOOKS_STYLE_FILE "/sdcard/config/books_reader.cfg"
 #define BOOKS_MAX_PAGES 4096
 #define BOOKS_PAGE_TEXT_CAP 8192
-#define BOOKS_BODY_W 420
-#define BOOKS_BODY_H 320
-#define BOOKS_BODY_LINE_SPACE 2
-#define BOOKS_LARGE_ZOOM 341
-#define BOOKS_ZOOM_NONE 256
 #define BOOKS_PAGE_STEP 8
 #define BOOKS_QUEUE_LEN 4
 #define BOOKS_WORKER_STACK 10240
@@ -70,6 +98,7 @@ static void font_change(lv_event_t *e);
 #define C_TEXT      lv_color_hex(0xe6edf3)
 #define C_MUTED     lv_color_hex(0x8b949e)
 #define C_BORDER    lv_color_hex(0x30363d)
+#define C_WARN      lv_color_hex(0xf85149)
 
 typedef struct {
     uint8_t type;
@@ -99,14 +128,41 @@ static lv_obj_t *s_shelf_msg;
 static lv_obj_t *s_shelf_list;
 static lv_obj_t *s_reader_title;
 static lv_obj_t *s_page_label;
-static lv_obj_t *s_page_info;
+static lv_obj_t *s_touch_layer;
+static lv_obj_t *s_status_bar;
+static lv_obj_t *s_status_time;
+static lv_obj_t *s_status_progress;
+static lv_obj_t *s_status_battery;
+static lv_obj_t *s_menu_layer;
+static lv_obj_t *s_menu_time;
+static lv_obj_t *s_menu_battery;
+static lv_obj_t *s_menu_progress;
+static lv_obj_t *s_menu_pages;
+static lv_obj_t *s_appearance_layer;
+static lv_obj_t *s_preset_btn[BOOKS_UI_PRESET_COUNT];
+static lv_obj_t *s_bg_swatch[BOOKS_UI_BG_COUNT];
+static lv_obj_t *s_fg_swatch[BOOKS_UI_FG_COUNT];
+static lv_obj_t *s_line_dec_btn;
+static lv_obj_t *s_line_inc_btn;
+static lv_obj_t *s_line_value;
+static lv_obj_t *s_margin_dec_btn;
+static lv_obj_t *s_margin_inc_btn;
+static lv_obj_t *s_margin_value;
+static lv_obj_t *s_status_toggle_btn;
+static lv_obj_t *s_appearance_msg;
 static lv_obj_t *s_prev_btn;
 static lv_obj_t *s_next_btn;
 static lv_timer_t *s_tick;
 static media_rows_t s_rows;
 
+static books_ui_style_t s_style;
+static books_ui_touch_t s_touch;
+static uint32_t s_info_next_ms;
+static bool s_style_dirty;
+
 static bool s_inited;
 static bool s_shown;
+static bool s_menu_open;
 static bool s_worker_ok;
 static bool s_busy;
 static bool s_paginating;
@@ -328,6 +384,7 @@ static bool books_worker_start(void)
 }
 
 static void books_tick(lv_timer_t *t);
+static void books_start_chapter(int chapter, int target_page);
 static void books_shelf_home_cb(lv_event_t *e);
 static void books_shelf_refresh_cb(lv_event_t *e);
 static void books_shelf_row_cb(lv_event_t *e);
@@ -344,6 +401,120 @@ static void books_set_label(lv_obj_t *label, const char *text)
     }
     if (strcmp(lv_label_get_text(label), text) != 0) {
         lv_label_set_text(label, text);
+    }
+}
+
+static void books_style_load(void)
+{
+    books_ui_style_defaults(&s_style);
+    s_style_dirty = false;
+
+    FILE *fp = fopen(BOOKS_STYLE_FILE, "rb");
+    if (!fp) {
+        return;
+    }
+    char buf[BOOKS_UI_CONFIG_TEXT_MAX + 1];
+    size_t n = fread(buf, 1, sizeof(buf), fp);
+    fclose(fp);
+    if (n > BOOKS_UI_CONFIG_TEXT_MAX) {
+        ESP_LOGW(TAG, "阅读外观配置过大，使用默认值");
+        return;
+    }
+    books_ui_style_t loaded;
+    if (!books_ui_style_parse(buf, n, &loaded)) {
+        ESP_LOGW(TAG, "阅读外观配置无效，使用默认值");
+        return;
+    }
+    s_style = loaded;
+}
+
+static bool books_style_save(void)
+{
+    char text[BOOKS_UI_CONFIG_TEXT_MAX];
+    size_t len = books_ui_style_format(&s_style, text, sizeof(text));
+    if (!len) {
+        return false;
+    }
+
+    char tmp[sizeof(BOOKS_STYLE_FILE) + 8];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", BOOKS_STYLE_FILE);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp)) {
+        return false;
+    }
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) {
+        s_style_dirty = true;
+        return false;
+    }
+    bool ok = fwrite(text, 1, len, fp) == len;
+    if (fclose(fp) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        remove(tmp);
+        s_style_dirty = true;
+        return false;
+    }
+    remove(BOOKS_STYLE_FILE);
+    if (rename(tmp, BOOKS_STYLE_FILE) != 0) {
+        remove(tmp);
+        s_style_dirty = true;
+        return false;
+    }
+    s_style_dirty = false;
+    return true;
+}
+
+static void books_apply_reader_style(void)
+{
+    books_ui_layout_t layout = books_ui_layout_compute(&s_style, s_large_font);
+    s_lines_per_page = layout.max_lines;
+
+    if (s_reader_view) {
+        lv_obj_set_style_bg_color(s_reader_view, lv_color_hex(s_style.bg), 0);
+        lv_obj_set_style_bg_opa(s_reader_view, LV_OPA_COVER, 0);
+    }
+    if (s_page_label) {
+        lv_obj_set_pos(s_page_label, layout.body_x, layout.body_y);
+        lv_obj_set_size(s_page_label, layout.logical_w, layout.logical_h);
+        lv_obj_set_style_text_color(s_page_label, lv_color_hex(s_style.fg), 0);
+        lv_obj_set_style_text_line_space(s_page_label, s_style.line_space, 0);
+        lv_obj_set_style_transform_pivot_x(s_page_label, 0, 0);
+        lv_obj_set_style_transform_pivot_y(s_page_label, 0, 0);
+        lv_obj_set_style_transform_zoom(s_page_label, layout.zoom, 0);
+    }
+    if (s_status_bar) {
+        if (s_style.status_bar) {
+            lv_obj_clear_flag(s_status_bar, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_status_bar, LV_OBJ_FLAG_HIDDEN);
+        }
+        int margin = (int)s_style.margin;
+        int progress_w = BOOKS_UI_WIDTH - margin * 2 - 140;
+        if (progress_w < 80) {
+            progress_w = 80;
+        }
+        if (s_status_time) {
+            lv_obj_set_pos(s_status_time, margin, 1);
+            lv_obj_set_size(s_status_time, 64, 26);
+            lv_obj_set_style_text_color(s_status_time, lv_color_hex(s_style.fg), 0);
+        }
+        if (s_status_progress) {
+            lv_obj_set_pos(s_status_progress, margin + 70, 1);
+            lv_obj_set_size(s_status_progress, progress_w, 26);
+            lv_obj_set_style_text_color(s_status_progress, lv_color_hex(s_style.fg), 0);
+        }
+        if (s_status_battery) {
+            lv_obj_set_pos(s_status_battery, BOOKS_UI_WIDTH - margin - 70, 1);
+            lv_obj_set_size(s_status_battery, 70, 26);
+            lv_obj_set_style_text_color(s_status_battery, lv_color_hex(s_style.fg), 0);
+        }
+    }
+    if (font_btn) {
+        lv_obj_t *label = lv_obj_get_child(font_btn, 0);
+        if (label) {
+            books_set_label(label, s_large_font ? "字号-" : "字号+");
+        }
     }
 }
 
@@ -404,7 +575,7 @@ static lv_obj_t *books_label(lv_obj_t *parent, const char *text, const lv_font_t
     lv_obj_set_style_text_font(l, font, 0);
     lv_obj_set_style_text_color(l, color, 0);
     lv_obj_set_style_pad_all(l, 0, 0);
-    lv_obj_clear_flag(l, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     return l;
 }
 
@@ -425,11 +596,33 @@ static lv_obj_t *books_button(lv_obj_t *parent, const char *text, int x, int y,
     lv_label_set_text(l, text);
     lv_obj_set_style_text_font(l, &cjk_font_24, 0);
     lv_obj_set_style_text_color(l, C_TEXT, 0);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_center(l);
     if (cb) {
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, user);
     }
     return b;
+}
+
+static lv_obj_t *books_swatch(lv_obj_t *parent, int x, int y, int size, uint32_t color,
+                              lv_event_cb_t cb, int index)
+{
+    lv_obj_t *sw = lv_btn_create(parent);
+    if (!sw) {
+        return NULL;
+    }
+    lv_obj_remove_style_all(sw);
+    lv_obj_set_pos(sw, x, y);
+    lv_obj_set_size(sw, size, size);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(sw, 8, 0);
+    lv_obj_set_style_border_width(sw, 1, 0);
+    lv_obj_set_style_border_color(sw, C_BORDER, 0);
+    if (cb) {
+        lv_obj_add_event_cb(sw, cb, LV_EVENT_CLICKED, (void *)(intptr_t)index);
+    }
+    return sw;
 }
 
 static void books_bind_shelf_row(lv_obj_t *label, int index)
@@ -490,25 +683,88 @@ static bool books_ui_build(void)
     lv_obj_set_pos(s_reader_view, 0, 0);
     lv_obj_set_size(s_reader_view, 460, 460);
     lv_obj_clear_flag(s_reader_view, LV_OBJ_FLAG_SCROLLABLE);
-    books_button(s_reader_view, "书架", 12, 8, 84, 40, books_reader_shelf_cb, NULL);
-    s_reader_title = books_label(s_reader_view, "图书", &cjk_font_24, 100, 10, 260, 36, C_TEXT);
-    lv_obj_set_style_text_align(s_reader_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(s_reader_title, LV_LABEL_LONG_DOT);
-    books_button(s_reader_view, "主页", 364, 8, 84, 40, books_reader_home_cb, NULL);
-
-    s_page_label = books_label(s_reader_view, "", &cjk_font_24, 20, 56, BOOKS_BODY_W,
-                               BOOKS_BODY_H, C_TEXT);
+    s_page_label = books_label(s_reader_view, "", &cjk_font_24, 20, 20, 420, 420, C_TEXT);
     lv_label_set_long_mode(s_page_label, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_line_space(s_page_label, BOOKS_BODY_LINE_SPACE, 0);
+    lv_obj_set_style_text_line_space(s_page_label, BOOKS_UI_DEFAULT_LINE_SPACE, 0);
     lv_obj_set_style_transform_pivot_x(s_page_label, 0, 0);
     lv_obj_set_style_transform_pivot_y(s_page_label, 0, 0);
-    lv_obj_set_style_transform_zoom(s_page_label, BOOKS_ZOOM_NONE, 0);
-    s_page_info = books_label(s_reader_view, "", &cjk_font_24, 20, 380, 420, 28, C_MUTED);
-    lv_obj_set_style_text_align(s_page_info, LV_TEXT_ALIGN_CENTER, 0);
-    s_prev_btn = books_button(s_reader_view, "上一页", 12, 410, 110, 44, books_prev_cb, NULL);
-    books_button(s_reader_view, "目录", 130, 410, 96, 44, toc_show, NULL);
-    font_btn = books_button(s_reader_view, "字号+", 234, 410, 96, 44, font_change, NULL);
-    s_next_btn = books_button(s_reader_view, "下一页", 338, 410, 110, 44, books_next_cb, NULL);
+    lv_obj_set_style_transform_zoom(s_page_label, BOOKS_UI_ZOOM_NONE, 0);
+
+    s_status_bar = lv_obj_create(s_reader_view);
+    lv_obj_remove_style_all(s_status_bar);
+    lv_obj_set_pos(s_status_bar, 0, 0);
+    lv_obj_set_size(s_status_bar, BOOKS_UI_WIDTH, BOOKS_UI_STATUS_H);
+    lv_obj_clear_flag(s_status_bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    s_status_time = books_label(s_status_bar, "", &cjk_font_24, 20, 1, 64, 26, C_TEXT);
+    s_status_progress = books_label(s_status_bar, "", &cjk_font_24, 90, 1, 280, 26, C_TEXT);
+    lv_obj_set_style_text_align(s_status_progress, LV_TEXT_ALIGN_CENTER, 0);
+    s_status_battery = books_label(s_status_bar, "", &cjk_font_24, 370, 1, 70, 26, C_TEXT);
+    lv_obj_set_style_text_align(s_status_battery, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_add_flag(s_status_bar, LV_OBJ_FLAG_HIDDEN);
+
+    s_touch_layer = lv_obj_create(s_reader_view);
+    lv_obj_remove_style_all(s_touch_layer);
+    lv_obj_set_pos(s_touch_layer, 0, 0);
+    lv_obj_set_size(s_touch_layer, BOOKS_UI_WIDTH, BOOKS_UI_HEIGHT);
+    lv_obj_clear_flag(s_touch_layer, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_touch_layer, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_touch_layer, books_touch_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_touch_layer, books_touch_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s_touch_layer, books_touch_cb, LV_EVENT_PRESS_LOST, NULL);
+
+    s_menu_layer = lv_obj_create(s_reader_view);
+    lv_obj_remove_style_all(s_menu_layer);
+    lv_obj_set_pos(s_menu_layer, 0, 0);
+    lv_obj_set_size(s_menu_layer, BOOKS_UI_WIDTH, BOOKS_UI_HEIGHT);
+    lv_obj_set_style_bg_color(s_menu_layer, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_menu_layer, LV_OPA_50, 0);
+    lv_obj_clear_flag(s_menu_layer, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_menu_layer, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_menu_layer, books_menu_mask_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_menu_layer, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *menu_top = lv_obj_create(s_menu_layer);
+    lv_obj_remove_style_all(menu_top);
+    lv_obj_set_pos(menu_top, 10, 8);
+    lv_obj_set_size(menu_top, 440, 108);
+    lv_obj_set_style_bg_color(menu_top, C_CARD, 0);
+    lv_obj_set_style_bg_opa(menu_top, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(menu_top, C_BORDER, 0);
+    lv_obj_set_style_border_width(menu_top, 1, 0);
+    lv_obj_set_style_radius(menu_top, 14, 0);
+    lv_obj_clear_flag(menu_top, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(menu_top, LV_OBJ_FLAG_CLICKABLE);
+    s_menu_time = books_label(menu_top, "", &cjk_font_24, 14, 6, 64, 30, C_TEXT);
+    s_reader_title = books_label(menu_top, "图书", &cjk_font_24, 82, 8, 218, 30, C_TEXT);
+    lv_obj_set_style_text_align(s_reader_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(s_reader_title, LV_LABEL_LONG_DOT);
+    s_menu_battery = books_label(menu_top, "", &cjk_font_24, 304, 6, 122, 30, C_TEXT);
+    lv_obj_set_style_text_align(s_menu_battery, LV_TEXT_ALIGN_RIGHT, 0);
+    s_menu_progress = books_label(menu_top, "", &cjk_font_24, 14, 38, 412, 30, C_TEXT);
+    s_menu_pages = books_label(menu_top, "", &cjk_font_24, 14, 70, 412, 30, C_TEXT);
+    lv_label_set_long_mode(s_menu_pages, LV_LABEL_LONG_DOT);
+
+    lv_obj_t *menu_bottom = lv_obj_create(s_menu_layer);
+    lv_obj_remove_style_all(menu_bottom);
+    lv_obj_set_pos(menu_bottom, 10, 340);
+    lv_obj_set_size(menu_bottom, 440, 112);
+    lv_obj_set_style_bg_color(menu_bottom, C_CARD, 0);
+    lv_obj_set_style_bg_opa(menu_bottom, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(menu_bottom, C_BORDER, 0);
+    lv_obj_set_style_border_width(menu_bottom, 1, 0);
+    lv_obj_set_style_radius(menu_bottom, 14, 0);
+    lv_obj_clear_flag(menu_bottom, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(menu_bottom, LV_OBJ_FLAG_CLICKABLE);
+    s_prev_btn = books_button(menu_bottom, "上一页", 8, 8, 100, 40, books_prev_cb, NULL);
+    books_button(menu_bottom, "目录", 116, 8, 100, 40, toc_show, NULL);
+    font_btn = books_button(menu_bottom, "字号+", 224, 8, 100, 40, font_change, NULL);
+    s_next_btn = books_button(menu_bottom, "下一页", 332, 8, 100, 40, books_next_cb, NULL);
+    books_button(menu_bottom, "书架", 8, 56, 100, 40, books_reader_shelf_cb, NULL);
+    books_button(menu_bottom, "主页", 116, 56, 100, 40, books_reader_home_cb, NULL);
+    books_button(menu_bottom, "外观", 224, 56, 100, 40, books_appearance_open_cb, NULL);
+    books_button(menu_bottom, "关闭", 332, 56, 100, 40, books_menu_close_cb, NULL);
+
+    books_appearance_build();
     toc_build();
 
     s_error_layer = lv_obj_create(s_page);
@@ -542,6 +798,70 @@ static bool books_ui_build(void)
     lv_obj_add_flag(s_error_layer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_page, LV_OBJ_FLAG_HIDDEN);
     return true;
+}
+
+static void books_appearance_build(void)
+{
+    s_appearance_layer = lv_obj_create(s_reader_view);
+    lv_obj_remove_style_all(s_appearance_layer);
+    lv_obj_set_pos(s_appearance_layer, 0, 0);
+    lv_obj_set_size(s_appearance_layer, BOOKS_UI_WIDTH, BOOKS_UI_HEIGHT);
+    lv_obj_set_style_bg_color(s_appearance_layer, C_BG, 0);
+    lv_obj_set_style_bg_opa(s_appearance_layer, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s_appearance_layer, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_appearance_layer, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_appearance_layer, LV_OBJ_FLAG_HIDDEN);
+
+    books_label(s_appearance_layer, "阅读外观", &cjk_font_24, 16, 8, 280, 36, C_TEXT);
+    books_button(s_appearance_layer, "返回", 364, 6, 84, 40,
+                 books_appearance_back_cb, NULL);
+
+    books_label(s_appearance_layer, "预设", &cjk_font_24, 14, 54, 64, 36, C_TEXT);
+    static const char *const preset_names[BOOKS_UI_PRESET_COUNT] = {
+        "默认", "护眼", "夜间", "纸张",
+    };
+    for (int i = 0; i < BOOKS_UI_PRESET_COUNT; i++) {
+        s_preset_btn[i] = books_button(s_appearance_layer, preset_names[i],
+                                       84 + i * 92, 54, 86, 38,
+                                       books_preset_cb, (void *)(intptr_t)i);
+    }
+
+    books_label(s_appearance_layer, "背景", &cjk_font_24, 14, 102, 64, 36, C_TEXT);
+    for (size_t i = 0; i < BOOKS_UI_BG_COUNT; i++) {
+        s_bg_swatch[i] = books_swatch(s_appearance_layer, 84 + (int)i * 44, 102, 36,
+                                      books_ui_bg_palette(i), books_bg_swatch_cb, (int)i);
+    }
+
+    books_label(s_appearance_layer, "文字", &cjk_font_24, 14, 146, 64, 36, C_TEXT);
+    for (size_t i = 0; i < BOOKS_UI_FG_COUNT; i++) {
+        s_fg_swatch[i] = books_swatch(s_appearance_layer, 84 + (int)i * 44, 146, 36,
+                                      books_ui_fg_palette(i), books_fg_swatch_cb, (int)i);
+    }
+
+    books_label(s_appearance_layer, "行距", &cjk_font_24, 14, 194, 64, 36, C_TEXT);
+    s_line_dec_btn = books_button(s_appearance_layer, "-", 120, 190, 44, 40,
+                                  books_line_dec_cb, NULL);
+    s_line_value = books_label(s_appearance_layer, "2", &cjk_font_24, 170, 194, 60, 36, C_TEXT);
+    lv_obj_set_style_text_align(s_line_value, LV_TEXT_ALIGN_CENTER, 0);
+    s_line_inc_btn = books_button(s_appearance_layer, "+", 236, 190, 44, 40,
+                                  books_line_inc_cb, NULL);
+
+    books_label(s_appearance_layer, "页边距", &cjk_font_24, 14, 238, 88, 36, C_TEXT);
+    s_margin_dec_btn = books_button(s_appearance_layer, "-", 120, 234, 44, 40,
+                                    books_margin_dec_cb, NULL);
+    s_margin_value = books_label(s_appearance_layer, "20", &cjk_font_24, 170, 238, 60, 36, C_TEXT);
+    lv_obj_set_style_text_align(s_margin_value, LV_TEXT_ALIGN_CENTER, 0);
+    s_margin_inc_btn = books_button(s_appearance_layer, "+", 236, 234, 44, 40,
+                                    books_margin_inc_cb, NULL);
+
+    books_label(s_appearance_layer, "状态栏", &cjk_font_24, 14, 284, 88, 36, C_TEXT);
+    s_status_toggle_btn = books_button(s_appearance_layer, "已关闭", 120, 280, 120, 40,
+                                       books_status_toggle_cb, NULL);
+
+    s_appearance_msg = books_label(s_appearance_layer, "", &cjk_font_24, 14, 330, 432, 36,
+                                   C_MUTED);
+    books_label(s_appearance_layer, "对比度不足不会应用，可先选预设", &cjk_font_24,
+                14, 378, 432, 36, C_MUTED);
 }
 
 /* ---------------- worker 结果和命令 ---------------- */
@@ -623,8 +943,13 @@ static void books_progress_commit(void)
     if (!s_progress || !s_current_path[0] || s_chapter_idx < 0 || s_page_count <= 0) {
         return;
     }
-    book_progress_update(s_progress, s_current_path, (unsigned)s_chapter_idx,
-                         (unsigned)s_page_idx | (s_large_font ? LARGE_PAGE_FLAG : 0));
+    uint32_t anchor = BOOK_PROGRESS_NO_ANCHOR;
+    if (s_page_offsets && s_page_idx >= 0 && s_page_idx < s_page_count) {
+        anchor = s_page_offsets[s_page_idx];
+    }
+    book_progress_update_anchor(s_progress, s_current_path, (unsigned)s_chapter_idx,
+                                (unsigned)s_page_idx | (s_large_font ? LARGE_PAGE_FLAG : 0),
+                                anchor);
     s_progress_dirty = true;
     s_progress_dirty_at = lv_tick_get();
 }
@@ -634,6 +959,7 @@ static void books_error_show(const char *title, book_err_t err)
     if (!s_error_layer || !s_error_label) {
         return;
     }
+    books_hide_reader_overlays();
     char msg[256];
     snprintf(msg, sizeof(msg), "%s\n%s", title, book_strerror(err));
     lv_label_set_text(s_error_label, msg);
@@ -729,6 +1055,7 @@ static void books_shelf_refresh_rows(void)
 static void books_clear_chapter_state(void)
 {
     s_anchor = 0;
+    s_anchor_valid = false;
     lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
     if (s_chapter_text) {
         book_text_free(s_chapter_text);
@@ -765,25 +1092,8 @@ static void books_set_page_message(const char *text)
 
 static lv_coord_t books_body_width(void)
 {
-    return s_large_font ? (lv_coord_t)((BOOKS_BODY_W * BOOKS_ZOOM_NONE) / BOOKS_LARGE_ZOOM)
-                        : BOOKS_BODY_W;
-}
-
-static lv_coord_t books_body_height(void)
-{
-    return s_large_font ? (lv_coord_t)((BOOKS_BODY_H * BOOKS_ZOOM_NONE) / BOOKS_LARGE_ZOOM)
-                        : BOOKS_BODY_H;
-}
-
-static lv_coord_t books_line_space(void)
-{
-    return s_large_font ? 1 : BOOKS_BODY_LINE_SPACE;
-}
-
-static int books_max_lines(void)
-{
-    int lines = books_body_height() / (cjk_font_24.line_height + books_line_space());
-    return lines > 0 ? lines : 1;
+    books_ui_layout_t layout = books_ui_layout_compute(&s_style, s_large_font);
+    return (lv_coord_t)layout.logical_w;
 }
 
 static void books_render_page(void)
@@ -841,32 +1151,67 @@ static void books_render_page(void)
 
 static void books_update_reader_ui(void)
 {
-    char info[80];
-    if (s_busy) {
-        snprintf(info, sizeof(info), "正在加载…");
-    } else if (s_paginating) {
-        snprintf(info, sizeof(info), "正在排版…");
-    } else if (s_chapter_count > 0 && s_page_count > 0 && s_chapter_idx >= 0) {
-        snprintf(info, sizeof(info), "第 %d/%d 章  %d/%d 页", s_chapter_idx + 1,
-                 s_chapter_count, s_page_idx + 1, s_page_count);
-    } else {
-        info[0] = 0;
+    bool ready = !s_busy && !s_paginating && s_chapter_count > 0 && s_page_count > 0 &&
+                 s_chapter_idx >= 0 && s_chapter_idx < s_chapter_count &&
+                 s_page_idx >= 0 && s_page_idx < s_page_count;
+
+    if (s_menu_pages) {
+        char info[96];
+        if (s_busy) {
+            books_set_label(s_menu_pages, "正在加载…");
+        } else if (s_paginating) {
+            books_set_label(s_menu_pages, "正在排版…");
+        } else if (ready) {
+            snprintf(info, sizeof(info), "章 %d/%d · 页 %d/%d",
+                     s_chapter_idx + 1, s_chapter_count,
+                     s_page_idx + 1, s_page_count);
+            books_set_label(s_menu_pages, info);
+        } else {
+            books_set_label(s_menu_pages, "");
+        }
     }
-    books_set_label(s_page_info, info);
-    bool idle = !s_busy && !s_paginating && s_page_count > 0;
+    if (s_menu_progress) {
+        char info[40];
+        if (ready) {
+            unsigned pct = books_ui_book_percent(s_chapter_idx, s_chapter_count,
+                                                 s_page_idx, s_page_count);
+            snprintf(info, sizeof(info), "全书约 %u%%", pct);
+        } else {
+            snprintf(info, sizeof(info), "全书约 --%%");
+        }
+        books_set_label(s_menu_progress, info);
+    }
+    if (s_status_progress) {
+        char info[32];
+        if (ready) {
+            unsigned pct = books_ui_book_percent(s_chapter_idx, s_chapter_count,
+                                                 s_page_idx, s_page_count);
+            snprintf(info, sizeof(info), "全书 %u%%", pct);
+        } else {
+            snprintf(info, sizeof(info), "全书 --%%");
+        }
+        books_set_label(s_status_progress, info);
+    }
+
+    bool idle = ready;
     bool can_prev = idle && (s_page_idx > 0 || s_chapter_idx > 0);
     bool can_next = idle && (s_page_idx + 1 < s_page_count ||
                             s_chapter_idx + 1 < s_chapter_count);
-    if (can_prev) {
-        lv_obj_clear_state(s_prev_btn, LV_STATE_DISABLED);
-    } else {
-        lv_obj_add_state(s_prev_btn, LV_STATE_DISABLED);
+    if (s_prev_btn) {
+        if (can_prev) {
+            lv_obj_clear_state(s_prev_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_add_state(s_prev_btn, LV_STATE_DISABLED);
+        }
     }
-    if (can_next) {
-        lv_obj_clear_state(s_next_btn, LV_STATE_DISABLED);
-    } else {
-        lv_obj_add_state(s_next_btn, LV_STATE_DISABLED);
+    if (s_next_btn) {
+        if (can_next) {
+            lv_obj_clear_state(s_next_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_add_state(s_next_btn, LV_STATE_DISABLED);
+        }
     }
+    books_refresh_clock_battery();
 }
 
 static void books_finish_pagination(void)
@@ -876,11 +1221,10 @@ static void books_finish_pagination(void)
         books_error_show("章节排版失败", BOOK_ERR_FORMAT);
         return;
     }
-    if (s_anchor) {
-        s_page_idx = 0;
-        while (s_page_idx+1 < s_page_count && s_page_offsets[s_page_idx+1] <= s_anchor)
-            ++s_page_idx;
+    if (s_anchor_valid) {
+        s_page_idx = books_ui_page_for_anchor(s_page_offsets, s_page_count, s_anchor);
         s_anchor = 0;
+        s_anchor_valid = false;
     } else if (s_pending_target_page < 0 || s_pending_target_page >= s_page_count) {
         s_page_idx = s_page_count - 1;
     } else {
@@ -962,6 +1306,430 @@ static void books_paginate_step(void)
             books_finish_pagination();
             return;
         }
+    }
+}
+
+static void books_capture_anchor_if_stable(void)
+{
+    if (!s_paginating && s_chapter_text && s_page_count > 0 && s_page_offsets &&
+        s_page_idx >= 0 && s_page_idx < s_page_count) {
+        s_anchor = s_page_offsets[s_page_idx];
+        s_anchor_valid = true;
+    }
+}
+
+static void books_restart_layout_pagination(void)
+{
+    if (s_view != BOOKS_VIEW_READER || s_busy || !s_chapter_text) {
+        return;
+    }
+    books_begin_pagination(0);
+}
+
+static void books_style_apply_msg(const char *text, bool error)
+{
+    if (!s_appearance_msg) {
+        return;
+    }
+    books_set_label(s_appearance_msg, text ? text : "");
+    lv_obj_set_style_text_color(s_appearance_msg, error ? C_WARN : C_MUTED, 0);
+}
+
+static void books_appearance_refresh(void)
+{
+    if (!s_appearance_layer) {
+        return;
+    }
+    if (s_line_value) {
+        lv_label_set_text_fmt(s_line_value, "%u", (unsigned)s_style.line_space);
+    }
+    if (s_margin_value) {
+        lv_label_set_text_fmt(s_margin_value, "%u", (unsigned)s_style.margin);
+    }
+    if (s_status_toggle_btn) {
+        lv_obj_t *label = lv_obj_get_child(s_status_toggle_btn, 0);
+        if (label) {
+            books_set_label(label, s_style.status_bar ? "已开启" : "已关闭");
+        }
+    }
+
+    int active = books_ui_style_preset_match(&s_style);
+    for (int i = 0; i < BOOKS_UI_PRESET_COUNT; i++) {
+        if (s_preset_btn[i]) {
+            lv_obj_set_style_bg_color(s_preset_btn[i], active == i ? C_ACCENT : C_BTN, 0);
+        }
+    }
+
+    int bg_index = books_ui_palette_find(s_style.bg, true);
+    for (int i = 0; i < BOOKS_UI_BG_COUNT; i++) {
+        if (s_bg_swatch[i]) {
+            bool selected = i == bg_index;
+            lv_obj_set_style_border_width(s_bg_swatch[i], selected ? 2 : 1, 0);
+            lv_obj_set_style_border_color(s_bg_swatch[i], selected ? C_ACCENT : C_BORDER, 0);
+        }
+    }
+    int fg_index = books_ui_palette_find(s_style.fg, false);
+    for (int i = 0; i < BOOKS_UI_FG_COUNT; i++) {
+        if (s_fg_swatch[i]) {
+            bool selected = i == fg_index;
+            lv_obj_set_style_border_width(s_fg_swatch[i], selected ? 2 : 1, 0);
+            lv_obj_set_style_border_color(s_fg_swatch[i], selected ? C_ACCENT : C_BORDER, 0);
+        }
+    }
+
+    if (s_line_dec_btn) {
+        if (s_style.line_space <= BOOKS_UI_LINE_SPACE_MIN) {
+            lv_obj_add_state(s_line_dec_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(s_line_dec_btn, LV_STATE_DISABLED);
+        }
+    }
+    if (s_line_inc_btn) {
+        if (s_style.line_space >= BOOKS_UI_LINE_SPACE_MAX) {
+            lv_obj_add_state(s_line_inc_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(s_line_inc_btn, LV_STATE_DISABLED);
+        }
+    }
+    if (s_margin_dec_btn) {
+        if (s_style.margin <= BOOKS_UI_MARGIN_MIN) {
+            lv_obj_add_state(s_margin_dec_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(s_margin_dec_btn, LV_STATE_DISABLED);
+        }
+    }
+    if (s_margin_inc_btn) {
+        if (s_style.margin >= BOOKS_UI_MARGIN_MAX) {
+            lv_obj_add_state(s_margin_inc_btn, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(s_margin_inc_btn, LV_STATE_DISABLED);
+        }
+    }
+}
+
+static bool books_style_set(const books_ui_style_t *next)
+{
+    if (!next || !books_ui_style_valid(next)) {
+        return false;
+    }
+    bool changed = s_style.bg != next->bg || s_style.fg != next->fg ||
+                   s_style.line_space != next->line_space ||
+                   s_style.margin != next->margin ||
+                   s_style.status_bar != next->status_bar;
+    if (!changed) {
+        return true;
+    }
+    bool layout_changed = s_style.line_space != next->line_space ||
+                          s_style.margin != next->margin ||
+                          s_style.status_bar != next->status_bar;
+    if (layout_changed) {
+        books_capture_anchor_if_stable();
+    }
+    s_style = *next;
+    books_apply_reader_style();
+    if (layout_changed) {
+        books_restart_layout_pagination();
+    }
+    s_style_dirty = true;
+    bool saved = books_style_save();
+    books_update_reader_ui();
+    books_appearance_refresh();
+    return saved;
+}
+
+static void books_font_set(bool large)
+{
+    if (s_large_font == large) {
+        return;
+    }
+    books_capture_anchor_if_stable();
+    s_large_font = large;
+    books_apply_reader_style();
+    books_restart_layout_pagination();
+    books_update_reader_ui();
+}
+
+static void books_refresh_clock_battery(void)
+{
+    char time_text[6];
+    desk_clock_text(time_text);
+    if (s_menu_time) {
+        books_set_label(s_menu_time, time_text);
+    }
+    if (s_status_time) {
+        books_set_label(s_status_time, time_text);
+    }
+
+    sensor_sample_t sample = sensors_read();
+    char menu_battery[24];
+    char status_battery[16];
+    if (sample.battery_ok) {
+        snprintf(menu_battery, sizeof(menu_battery), "电量 %u%%", (unsigned)sample.percent);
+        snprintf(status_battery, sizeof(status_battery), "%u%%", (unsigned)sample.percent);
+    } else {
+        snprintf(menu_battery, sizeof(menu_battery), "电量 --");
+        snprintf(status_battery, sizeof(status_battery), "--");
+    }
+    if (s_menu_battery) {
+        books_set_label(s_menu_battery, menu_battery);
+    }
+    if (s_status_battery) {
+        books_set_label(s_status_battery, status_battery);
+    }
+}
+
+static void books_style_try_commit(const books_ui_style_t *next)
+{
+    if (!next || !books_ui_style_valid(next)) {
+        books_style_apply_msg("对比度不足，未应用", true);
+        return;
+    }
+    bool saved = books_style_set(next);
+    books_style_apply_msg(saved ? "已保存" : "保存失败", !saved);
+    books_appearance_refresh();
+}
+
+static void books_preset_cb(lv_event_t *e)
+{
+    int preset = (int)(intptr_t)lv_event_get_user_data(e);
+    books_ui_style_t next = s_style;
+    if (!books_ui_style_apply_preset(&next, preset)) {
+        return;
+    }
+    books_style_try_commit(&next);
+}
+
+static void books_bg_swatch_cb(lv_event_t *e)
+{
+    int index = (int)(intptr_t)lv_event_get_user_data(e);
+    if (index < 0 || index >= BOOKS_UI_BG_COUNT) {
+        return;
+    }
+    books_ui_style_t next = s_style;
+    next.bg = books_ui_bg_palette((size_t)index);
+    books_style_try_commit(&next);
+}
+
+static void books_fg_swatch_cb(lv_event_t *e)
+{
+    int index = (int)(intptr_t)lv_event_get_user_data(e);
+    if (index < 0 || index >= BOOKS_UI_FG_COUNT) {
+        return;
+    }
+    books_ui_style_t next = s_style;
+    next.fg = books_ui_fg_palette((size_t)index);
+    books_style_try_commit(&next);
+}
+
+static void books_line_dec_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_style.line_space <= BOOKS_UI_LINE_SPACE_MIN) {
+        return;
+    }
+    books_ui_style_t next = s_style;
+    next.line_space--;
+    books_style_try_commit(&next);
+}
+
+static void books_line_inc_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_style.line_space >= BOOKS_UI_LINE_SPACE_MAX) {
+        return;
+    }
+    books_ui_style_t next = s_style;
+    next.line_space++;
+    books_style_try_commit(&next);
+}
+
+static void books_margin_dec_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_style.margin <= BOOKS_UI_MARGIN_MIN) {
+        return;
+    }
+    books_ui_style_t next = s_style;
+    next.margin--;
+    books_style_try_commit(&next);
+}
+
+static void books_margin_inc_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_style.margin >= BOOKS_UI_MARGIN_MAX) {
+        return;
+    }
+    books_ui_style_t next = s_style;
+    next.margin++;
+    books_style_try_commit(&next);
+}
+
+static void books_status_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    books_ui_style_t next = s_style;
+    next.status_bar = s_style.status_bar ? 0 : 1;
+    books_style_try_commit(&next);
+}
+
+static void books_appearance_open_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!s_appearance_layer) {
+        return;
+    }
+    books_hide_reader_overlays();
+    books_style_apply_msg("", false);
+    lv_obj_clear_flag(s_appearance_layer, LV_OBJ_FLAG_HIDDEN);
+    books_appearance_refresh();
+}
+
+static void books_appearance_back_cb(lv_event_t *e)
+{
+    (void)e;
+    books_style_apply_msg("", false);
+    if (s_appearance_layer) {
+        lv_obj_add_flag(s_appearance_layer, LV_OBJ_FLAG_HIDDEN);
+    }
+    books_update_reader_ui();
+}
+
+static void books_turn_prev(void)
+{
+    if (!s_shown || s_view != BOOKS_VIEW_READER || s_busy || s_paginating ||
+        s_page_count <= 0) {
+        return;
+    }
+    if (s_page_idx > 0) {
+        s_page_idx--;
+        books_render_page();
+        books_update_reader_ui();
+        books_progress_commit();
+    } else if (s_chapter_idx > 0) {
+        books_start_chapter(s_chapter_idx - 1, -1);
+    }
+}
+
+static void books_turn_next(void)
+{
+    if (!s_shown || s_view != BOOKS_VIEW_READER || s_busy || s_paginating ||
+        s_page_count <= 0) {
+        return;
+    }
+    if (s_page_idx + 1 < s_page_count) {
+        s_page_idx++;
+        books_render_page();
+        books_update_reader_ui();
+        books_progress_commit();
+    } else if (s_chapter_idx + 1 < s_chapter_count) {
+        books_start_chapter(s_chapter_idx + 1, 0);
+    }
+}
+
+static void books_menu_set(bool open)
+{
+    if (!s_menu_layer) {
+        return;
+    }
+    s_menu_open = open;
+    if (open) {
+        if (s_appearance_layer) {
+            lv_obj_add_flag(s_appearance_layer, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (toc) {
+            lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_clear_flag(s_menu_layer, LV_OBJ_FLAG_HIDDEN);
+        books_update_reader_ui();
+    } else {
+        lv_obj_add_flag(s_menu_layer, LV_OBJ_FLAG_HIDDEN);
+        books_ui_touch_cancel(&s_touch);
+    }
+}
+
+static void books_hide_reader_overlays(void)
+{
+    books_menu_set(false);
+    if (toc) {
+        lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_appearance_layer) {
+        lv_obj_add_flag(s_appearance_layer, LV_OBJ_FLAG_HIDDEN);
+    }
+    books_ui_touch_cancel(&s_touch);
+}
+
+static void books_menu_mask_cb(lv_event_t *e)
+{
+    lv_obj_t *target = lv_event_get_target(e);
+    if (target == s_menu_layer) {
+        books_menu_set(false);
+    }
+}
+
+static void books_menu_close_cb(lv_event_t *e)
+{
+    (void)e;
+    books_menu_set(false);
+}
+
+static bool books_touch_blocked(void)
+{
+    if (s_menu_open) {
+        return true;
+    }
+    if (s_appearance_layer && !lv_obj_has_flag(s_appearance_layer, LV_OBJ_FLAG_HIDDEN)) {
+        return true;
+    }
+    if (toc && !lv_obj_has_flag(toc, LV_OBJ_FLAG_HIDDEN)) {
+        return true;
+    }
+    if (s_error_layer && !lv_obj_has_flag(s_error_layer, LV_OBJ_FLAG_HIDDEN)) {
+        return true;
+    }
+    return false;
+}
+
+static void books_touch_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (!s_shown || s_view != BOOKS_VIEW_READER) {
+        books_ui_touch_cancel(&s_touch);
+        return;
+    }
+    lv_indev_t *indev = lv_indev_get_act();
+    lv_point_t p;
+    memset(&p, 0, sizeof(p));
+    if (indev) {
+        lv_indev_get_point(indev, &p);
+    }
+
+    if (code == LV_EVENT_PRESSED) {
+        if (!indev || books_touch_blocked()) {
+            books_ui_touch_cancel(&s_touch);
+            return;
+        }
+        books_ui_touch_begin(&s_touch, p.x, p.y, lv_tick_get());
+        lv_event_stop_bubbling(e);
+    } else if (code == LV_EVENT_RELEASED) {
+        if (!indev || books_touch_blocked()) {
+            books_ui_touch_cancel(&s_touch);
+            return;
+        }
+        books_ui_action_t action = books_ui_touch_end(&s_touch, p.x, p.y,
+                                                      lv_tick_get(), BOOKS_UI_WIDTH);
+        lv_event_stop_bubbling(e);
+        if (action == BOOKS_UI_ACTION_PREV) {
+            books_turn_prev();
+        } else if (action == BOOKS_UI_ACTION_NEXT) {
+            books_turn_next();
+        } else if (action == BOOKS_UI_ACTION_MENU) {
+            books_menu_set(!s_menu_open);
+        }
+    } else if (code == LV_EVENT_PRESS_LOST) {
+        books_ui_touch_cancel(&s_touch);
+        lv_event_stop_bubbling(e);
     }
 }
 
@@ -1059,8 +1827,13 @@ static void books_tick(lv_timer_t *t)
     if (s_paginating) {
         books_paginate_step();
     }
+    uint32_t now = lv_tick_get();
+    if (s_view == BOOKS_VIEW_READER && (int32_t)(now - s_info_next_ms) >= 0) {
+        s_info_next_ms = now + 1000;
+        books_refresh_clock_battery();
+    }
     if (s_progress_dirty &&
-        (uint32_t)(lv_tick_get() - s_progress_dirty_at) >= BOOKS_PROGRESS_SAVE_DELAY_MS) {
+        (uint32_t)(now - s_progress_dirty_at) >= BOOKS_PROGRESS_SAVE_DELAY_MS) {
         books_progress_flush();
     }
 }
@@ -1083,27 +1856,10 @@ static void books_start_chapter(int chapter, int target_page)
     }
 }
 
-static void books_set_font(bool large)
-{
-    s_large_font = large;
-    s_lines_per_page = books_max_lines();
-    lv_obj_set_style_text_font(s_page_label, &cjk_font_24, 0);
-    lv_obj_set_style_text_line_space(s_page_label, books_line_space(), 0);
-    lv_obj_set_style_transform_pivot_x(s_page_label, 0, 0);
-    lv_obj_set_style_transform_pivot_y(s_page_label, 0, 0);
-    lv_obj_set_size(s_page_label, books_body_width(), books_body_height());
-    lv_obj_set_style_transform_zoom(s_page_label,
-                                    large ? BOOKS_LARGE_ZOOM : BOOKS_ZOOM_NONE, 0);
-    books_set_label(lv_obj_get_child(font_btn, 0), large ? "字号-" : "字号+");
-}
-
 static void font_change(lv_event_t *e)
 {
     (void)e;
-    if (s_busy || s_paginating || !s_page_count) return;
-    s_anchor = s_page_offsets[s_page_idx];
-    books_set_font(!s_large_font);
-    books_begin_pagination(0);
+    books_font_set(!s_large_font);
 }
 
 static void toc_refresh(int first)
@@ -1130,6 +1886,7 @@ static void toc_show(lv_event_t *e)
 {
     (void)e;
     if (s_busy || s_paginating || !s_page_count || s_chapter_count < 1) return;
+    books_menu_set(false);
     toc_refresh(s_chapter_idx / TOC_ROWS * TOC_ROWS);
     lv_obj_clear_flag(toc, LV_OBJ_FLAG_HIDDEN);
 }
@@ -1170,6 +1927,7 @@ static void toc_build(void)
     lv_obj_set_style_bg_color(toc, C_BG, 0);
     lv_obj_set_style_bg_opa(toc, LV_OPA_COVER, 0);
     lv_obj_clear_flag(toc, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(toc, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(toc, LV_OBJ_FLAG_HIDDEN);
     toc_range = books_label(toc, "", &cjk_font_24, 16, 12, 340, 36, C_TEXT);
     books_button(toc, "返回", 360, 6, 88, 42, toc_press, (void *)TOC_BACK);
@@ -1201,6 +1959,7 @@ static void books_begin_open(const char *path)
         books_error_show("无法打开图书", BOOK_ERR_IO);
         return;
     }
+    books_hide_reader_overlays();
     books_progress_flush();
     books_release_reader_memory();
     books_error_hide();
@@ -1215,10 +1974,15 @@ static void books_begin_open(const char *path)
         if (e) {
             chapter = e->chapter;
             page = e->page & ~LARGE_PAGE_FLAG;
-            books_set_font((e->page & LARGE_PAGE_FLAG) != 0);
+            s_large_font = (e->page & LARGE_PAGE_FLAG) != 0;
+            if (e->anchor != BOOK_PROGRESS_NO_ANCHOR) {
+                s_anchor = e->anchor;
+                s_anchor_valid = true;
+            }
         }
     }
     s_pending_target_page = page;
+    books_apply_reader_style();
     s_busy = true;
     char title[BOOK_PATH_MAX];
     books_display_name(path, title, sizeof(title));
@@ -1239,6 +2003,10 @@ static void books_show_shelf_now(void)
         return;
     }
     books_progress_flush();
+    if (s_style_dirty) {
+        (void)books_style_save();
+    }
+    books_hide_reader_overlays();
     books_release_reader_memory();
     s_current_path[0] = 0;
     s_busy = false;
@@ -1312,35 +2080,13 @@ static void books_reader_shelf_cb(lv_event_t *e)
 static void books_prev_cb(lv_event_t *e)
 {
     (void)e;
-    if (!s_shown || s_view != BOOKS_VIEW_READER || s_busy || s_paginating ||
-        s_page_count <= 0) {
-        return;
-    }
-    if (s_page_idx > 0) {
-        s_page_idx--;
-        books_render_page();
-        books_update_reader_ui();
-        books_progress_commit();
-    } else if (s_chapter_idx > 0) {
-        books_start_chapter(s_chapter_idx - 1, -1);
-    }
+    books_turn_prev();
 }
 
 static void books_next_cb(lv_event_t *e)
 {
     (void)e;
-    if (!s_shown || s_view != BOOKS_VIEW_READER || s_busy || s_paginating ||
-        s_page_count <= 0) {
-        return;
-    }
-    if (s_page_idx + 1 < s_page_count) {
-        s_page_idx++;
-        books_render_page();
-        books_update_reader_ui();
-        books_progress_commit();
-    } else if (s_chapter_idx + 1 < s_chapter_count) {
-        books_start_chapter(s_chapter_idx + 1, 0);
-    }
+    books_turn_next();
 }
 
 static void books_error_back_cb(lv_event_t *e)
@@ -1354,10 +2100,13 @@ static void books_error_back_cb(lv_event_t *e)
 
 static bool books_ui_init(void)
 {
+    (void)mkdir("/sdcard/config", 0777);
+    books_style_load();
     if (!books_ui_build()) {
         return false;
     }
-    s_lines_per_page = books_max_lines();
+    books_apply_reader_style();
+    books_appearance_refresh();
     s_worker_ok = books_worker_start();
     if (!s_worker_ok) {
         ESP_LOGE(TAG, "图书后台任务创建失败");
@@ -1369,7 +2118,6 @@ static bool books_ui_init(void)
     } else {
         lv_timer_pause(s_tick);
     }
-    (void)mkdir("/sdcard/config", 0777);
     s_progress = books_alloc(sizeof(*s_progress));
     if (s_progress) {
         book_progress_clear(s_progress);
@@ -1395,6 +2143,8 @@ void books_show(void)
     s_paginating = false;
     s_scan_pending = false;
     s_shelf_error = false;
+    s_info_next_ms = 0;
+    books_hide_reader_overlays();
     books_error_hide();
     lv_obj_clear_flag(s_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_page);
@@ -1431,6 +2181,10 @@ void books_hide(void)
         return;
     }
     books_progress_flush();
+    if (s_style_dirty) {
+        (void)books_style_save();
+    }
+    books_hide_reader_overlays();
     s_shown = false;
     s_busy = false;
     s_paginating = false;
@@ -1477,4 +2231,9 @@ bool books_open_path(const char *path)
     }
     books_begin_open(path);
     return true;
+}
+
+bool books_reading(void)
+{
+    return s_shown && s_view == BOOKS_VIEW_READER;
 }

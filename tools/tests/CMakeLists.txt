@@ -48,6 +48,11 @@ target_compile_options(book_core_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(book_core_test PRIVATE ZLIB::ZLIB)
 add_test(NAME book_core_test COMMAND book_core_test WORKING_DIRECTORY ${ROOT})
 
+add_executable(books_ui_test books_ui_test.c)
+target_include_directories(books_ui_test PRIVATE ${ROOT}/main)
+target_compile_options(books_ui_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME books_ui_test COMMAND books_ui_test WORKING_DIRECTORY ${ROOT})
+
 add_executable(symbol_font_test symbol_font_test.c ${ROOT}/main/symbol_font_24.c
                ${ROOT}/main/cjk_font_24.c ${LV_SOURCES})
 target_include_directories(symbol_font_test PRIVATE host ${ROOT}/main ${ROOT}/build ${LV})

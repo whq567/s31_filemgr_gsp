@@ -20,6 +20,7 @@ extern "C" {
 #define BOOK_MAX_META_BYTES      (8u * 1024u * 1024u)
 #define BOOK_MAX_ARCHIVE_BYTES   (512u * 1024u * 1024u)
 #define BOOK_PROGRESS_MAX        32
+#define BOOK_PROGRESS_NO_ANCHOR  UINT32_MAX
 
 typedef enum {
     BOOK_OK = 0,
@@ -46,6 +47,7 @@ typedef struct {
     char path[BOOK_PATH_MAX];
     uint16_t chapter;
     uint16_t page;
+    uint32_t anchor;    /* chapter text byte offset; BOOK_PROGRESS_NO_ANCHOR = unknown */
 } book_progress_entry_t;
 
 typedef struct {
@@ -81,6 +83,8 @@ book_err_t book_progress_load(const char *file, book_progress_set_t *set);
 book_err_t book_progress_save(const char *file, const book_progress_set_t *set);
 const book_progress_entry_t *book_progress_find(const book_progress_set_t *set, const char *path);
 void book_progress_update(book_progress_set_t *set, const char *path, unsigned chapter, unsigned page);
+void book_progress_update_anchor(book_progress_set_t *set, const char *path, unsigned chapter,
+                                 unsigned page, uint32_t anchor);
 
 #ifdef __cplusplus
 }
