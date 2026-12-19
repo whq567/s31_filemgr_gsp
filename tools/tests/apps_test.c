@@ -21,6 +21,7 @@ bool pet_prepare(void) { return ready; }
 PAGE(APP_HOME, home_show, home_hide)
 PAGE(APP_FILES, filemgr_show, filemgr_hide)
 PAGE(APP_PET, pet_open, pet_hide)
+PAGE(APP_BOOKS, books_show, books_hide)
 
 void music_ui_show(void)
 {
@@ -65,7 +66,7 @@ void home_show_about(void) { overlay = APP_ABOUT; }
 
 static void test_video_entry_stops_music(void)
 {
-    const app_id_t origins[] = {APP_HOME, APP_FILES, APP_MUSIC, APP_PET};
+    const app_id_t origins[] = {APP_HOME, APP_FILES, APP_MUSIC, APP_PET, APP_BOOKS};
     for (unsigned i = 0; i < sizeof(origins) / sizeof(origins[0]); i++) {
         assert(app_open(origins[i]));
         int stops = music_stop_calls;
@@ -105,8 +106,8 @@ int main(void)
     assert(apps_start() && shown == APP_HOME);
     assert(!app_open(APP_PET) && shown == APP_HOME);
     ready = true;
-    const app_id_t destinations[] = {APP_VIDEO, APP_FILES, APP_MUSIC};
-    for (unsigned i = 0; i < 3; i++) {
+    const app_id_t destinations[] = {APP_VIDEO, APP_FILES, APP_MUSIC, APP_BOOKS};
+    for (unsigned i = 0; i < sizeof(destinations)/sizeof(destinations[0]); i++) {
         assert(app_open(APP_PET) && shown == APP_PET);
         assert(app_open(destinations[i]) && shown == destinations[i]);
         for (app_id_t id = APP_SETTINGS; id < APP_COUNT; id++) {

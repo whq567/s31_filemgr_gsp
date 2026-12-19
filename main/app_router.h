@@ -16,7 +16,7 @@
  * prepare/show and never change the foreground app.
  */
 typedef enum {
-    APP_HOME, APP_FILES, APP_MUSIC, APP_VIDEO, APP_PET,
+    APP_HOME, APP_FILES, APP_MUSIC, APP_VIDEO, APP_PET, APP_BOOKS,
     APP_SETTINGS, APP_WIFI, APP_BT, APP_ABOUT, APP_QUICK, APP_BT_AUDIO,
     APP_COUNT
 } app_id_t;

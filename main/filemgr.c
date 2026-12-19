@@ -34,6 +34,7 @@
 #include "filemgr.h"
 #include "home.h"
 #include "app_router.h"
+#include "books.h"
 #include "driver/jpeg_decode.h"
 #include "esp_heap_caps.h"
 
@@ -1539,6 +1540,10 @@ static void open_entry(int idx)
         static char path[PATH_MAX_LEN * 2];
         join_path(path, sizeof(path), s_cwd, s_entries[idx].name);
 
+        if (ext_is(path, ".epub") || ext_is(path, ".txt")) {
+            if (app_open(APP_BOOKS)) books_open_path(path);
+            return;
+        }
         if (is_text_file(s_entries[idx].name)) {
             show_text_file(path, s_entries[idx].name);
             return;

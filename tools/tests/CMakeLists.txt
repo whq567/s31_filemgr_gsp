@@ -30,3 +30,20 @@ foreach(t app_router_test apps_test resource_test shake_test sensor_test appcfg_
     target_compile_options(${t} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
     add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${ROOT})
 endforeach()
+
+# MinGW installations carry zlib inside their target sysroot; CMake's FindZLIB
+# does not automatically search that directory, so seed the hints from the C
+# compiler location before falling back to a normal system lookup.
+get_filename_component(_zlib_cc_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+get_filename_component(_zlib_root "${_zlib_cc_dir}" DIRECTORY)
+find_path(ZLIB_INCLUDE_DIR NAMES zlib.h
+          HINTS "${_zlib_root}/x86_64-w64-mingw32/include" "${_zlib_root}/include")
+find_library(ZLIB_LIBRARY NAMES z
+             HINTS "${_zlib_root}/x86_64-w64-mingw32/lib" "${_zlib_root}/lib")
+find_package(ZLIB REQUIRED)
+add_executable(book_core_test book_core_test.c ${ROOT}/main/book_core.c)
+target_include_directories(book_core_test PRIVATE ${ROOT}/main)
+target_compile_definitions(book_core_test PRIVATE BOOK_HOST_TEST)
+target_compile_options(book_core_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(book_core_test PRIVATE ZLIB::ZLIB)
+add_test(NAME book_core_test COMMAND book_core_test WORKING_DIRECTORY ${ROOT})

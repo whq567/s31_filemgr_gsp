@@ -75,9 +75,9 @@ static void stat_timer_cb(lv_timer_t *t)
     char local[6];
     desk_clock_text(local);
     char buf[80];
-    snprintf(buf, sizeof(buf), "WiFi%s BT%s %s",
-             settings_wifi_ready() ? "开" : "关",
-             settings_bt_ready() ? "开" : "关",
+    snprintf(buf, sizeof(buf), LV_SYMBOL_WIFI "%s  " LV_SYMBOL_BLUETOOTH "%s   %s",
+             settings_wifi_ready() ? "+" : "-",
+             settings_bt_ready() ? "+" : "-",
              local);
     if (strcmp(lv_label_get_text(s_stat), buf)) lv_label_set_text(s_stat, buf);
     battery_icon_update();
@@ -388,6 +388,12 @@ static void build_page_dots(void)
     update_dots(0);
 }
 
+static void open_books_cb(lv_event_t *event)
+{
+    (void)event;
+    app_open(APP_BOOKS);
+}
+
 static void open_pet_cb(lv_event_t *event)
 {
     (void)event;
@@ -428,18 +434,28 @@ void home_init(void)
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t *pet = lv_btn_create(bar);
-    lv_obj_set_size(pet, 72, 34);
-    lv_obj_align(pet, LV_ALIGN_LEFT_MID, 56, 0);
+    lv_obj_set_size(pet, 66, 34);
+    lv_obj_align(pet, LV_ALIGN_LEFT_MID, 50, 0);
     lv_obj_set_style_bg_color(pet, lv_color_hex(0x463454), 0);
     lv_obj_t *pet_label = lv_label_create(pet);
     lv_label_set_text(pet_label, "桌宠");
     lv_obj_center(pet_label);
     lv_obj_add_event_cb(pet, open_pet_cb, LV_EVENT_CLICKED, NULL);
 
+    lv_obj_t *books = lv_btn_create(bar);
+    lv_obj_set_size(books, 66, 34);
+    lv_obj_align(books, LV_ALIGN_LEFT_MID, 122, 0);
+    lv_obj_set_style_bg_color(books, lv_color_hex(0x22534d), 0);
+    lv_obj_t *books_label = lv_label_create(books);
+    lv_label_set_text(books_label, "图书");
+    lv_obj_center(books_label);
+    lv_obj_add_event_cb(books, open_books_cb, LV_EVENT_CLICKED, NULL);
+
     s_stat = lv_label_create(bar);
+    lv_obj_set_style_text_font(s_stat, &lv_font_montserrat_16, 0);
     lv_label_set_text(s_stat, "");
     lv_obj_set_style_text_color(s_stat, C_MUTED, 0);
-    lv_obj_align(s_stat, LV_ALIGN_LEFT_MID, 138, 0);
+    lv_obj_align(s_stat, LV_ALIGN_LEFT_MID, 198, 0);
     battery_icon_create(bar);
 
     /* 全屏 Tileview：应用页面左右滑动切换；磁贴坐标为屏幕坐标。 */
