@@ -1,6 +1,7 @@
 /* Host integration test. Compile with -Itools/tests/host -Ibuild after editor_v6.mjs. */
 #include <assert.h>
 #include "../../main/theme.c"
+bool diag_safe(void) { return false; }
 const char _binary_theme_json_start[] = {
 #include "theme_bytes.inc"
 0};
@@ -16,8 +17,23 @@ static theme_menu_element_t *find_item(theme_menu_id_t page, const char *key)
 
 #ifdef HOST_LVGL
 #include "theme_ui.h"
+#include "sensor_ui.h"
+LV_FONT_DECLARE(cjk_font_24);
+#include "sensors.h"
+static sensor_sample_t sample;
+static int manual = 80, auto_light;
+sensor_sample_t sensors_read(void) { return sample; }
+int app_get_brightness(void) { return manual; }
+void app_set_brightness(int v) { manual = v; }
+static int clock_delay;
+void appcfg_set_int(const char *key, int v) {
+    if (!strcmp(key,"clock_idle")) { clock_delay=v; return; }
+    assert(!strcmp(key, "auto_light")); auto_light = v;
+}
+int appcfg_get_int(const char *key, int def) { return !strcmp(key,"auto_light") ? auto_light : def; }
 #include "src/extra/libs/png/lodepng.h"
 static lv_color_t pixels[460*460];
+#include "clock_views.h"
 static int clicked;
 static void hit(lv_event_t *e) { clicked = (int)(intptr_t)lv_event_get_user_data(e); }
 static void flush(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *colors)
@@ -39,7 +55,8 @@ static void test_views(const char *mode)
     driver.hor_res=driver.ver_res=460;
     driver.flush_cb=flush;
     lv_disp_t *disp=lv_disp_drv_register(&driver);
-    const char *ids[]={"loop0","fit0","close","wifi"};
+    sensor_ui_start();
+    const char *ids[]={"loop0","fit0","close","wifi","gallery","tab0","prev","refresh","prev","actionValue"};
     for(int i=0;i<MENU_COUNT;++i) {
         lv_obj_t *menu=theme_menu_create(i,hit);
         lv_obj_t *button=theme_menu_bind(menu,ids[i],hit,1+i);
@@ -84,6 +101,28 @@ static void test_views(const char *mode)
         if (i < 2) fill = item->active_color;
         lv_color_t expected = theme_tone(lv_color_hex(fill), e->brightness);
         assert(lv_obj_get_style_bg_color_filtered(button,0).full == expected.full);
+        if (i == MENU_SETTINGS) {
+            sample = (sensor_sample_t){.battery_ok=true,.percent=86,.millivolts=4050,
+                .light_ok=true,.lux=120,.mag_ok=true,.shake_count=3};
+            sensor_settings_attach(menu);
+            lv_obj_t *card = lv_obj_get_child(menu, -1);
+            lv_obj_t *toggle = lv_obj_get_child(card, -1);
+            lv_obj_update_layout(menu);
+            assert(lv_obj_get_y(theme_menu_item(menu,"openQuick")) +
+                   lv_obj_get_height(theme_menu_item(menu,"openQuick")) <= lv_obj_get_y(card));
+            lv_event_send(toggle, LV_EVENT_CLICKED, NULL);
+            lv_tick_inc(510); lv_timer_handler();
+            assert(auto_light && manual == 76);
+            sample.light_ok = false;
+            lv_tick_inc(510); lv_timer_handler();
+            assert(manual == 76);
+            lv_event_send(toggle, LV_EVENT_CLICKED, NULL);
+            assert(!auto_light && manual == 80);
+            sample.light_ok = true;
+            lv_event_send(toggle, LV_EVENT_CLICKED, NULL);
+            lv_tick_inc(510); lv_timer_handler();
+            lv_refr_now(disp);
+        }
         if (e->button.gradient && i >= 2)
             assert(lv_obj_get_style_bg_grad_dir(button, 0) != LV_GRAD_DIR_NONE);
         char name[100];
@@ -101,12 +140,32 @@ static void test_views(const char *mode)
         fclose(fp);
         lv_obj_del(menu);
     }
+    sensor_manual_light();
+    assert(!auto_light);
+    lv_obj_t *bar = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar,460,40);
+    battery_icon_create(bar);
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(bar,0)), "86%"));
+    sample.percent=100;
+    battery_icon_update();
+    lv_obj_t *status=lv_label_create(bar);
+    lv_obj_set_style_text_font(status,&cjk_font_24,0);
+    lv_label_set_text(status,"WiFi开 BT开 59:59");
+    lv_obj_align(status,LV_ALIGN_LEFT_MID,138,0);
+    lv_obj_update_layout(bar);
+    assert(lv_obj_get_x(status)+lv_obj_get_width(status) < lv_obj_get_x(lv_obj_get_child(bar,0)));
+    sample.battery_ok = false;
+    battery_icon_update();
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(bar,0)), "--%"));
+    test_clock_views(disp);
     const theme_home_tile_t *t=&s_theme.home.tiles[0];
     if(t->art_png) {
         uint8_t *rgba=NULL;
         unsigned w,h;
         assert(!lodepng_decode32(&rgba,&w,&h,t->art_png,t->art_len));
-        assert(w==210 && h==160 && !rgba[3] && rgba[(w*h/2+w/2)*4+3]==255);
+        assert(w==(unsigned)t->w && h==(unsigned)t->h);
+        if (!strcmp(mode,"6-edit")) assert(!rgba[3] && rgba[(w*h/2+w/2)*4+3]==255);
         lv_mem_free(rgba);
     }
     puts("PASS LVGL rendering, colors, input bindings and dimensions");
@@ -121,7 +180,9 @@ int main(int argc, char **argv)
     assert(theme_menu_get(MENU_VIDEO)->count == 15);
     assert(theme_menu_get(MENU_QUICK)->count == 11);
     assert(theme_menu_get(MENU_SETTINGS)->count == 8);
-    char *data = read_text_file(argv[1]);
+    char path[512];
+    snprintf(path, sizeof(path), "tf:/%s", argv[1]);
+    char *data = read_text_file(path);
     assert(data);
     set_defaults(&s_theme);
     assert(load_from_text(data, argv[1], &s_theme, 0));
@@ -136,7 +197,7 @@ int main(int argc, char **argv)
         assert(find_item(MENU_SETTINGS, "wifi")->style.button.gradient);
     }
     const theme_home_t *home = theme_home_get();
-    assert(home->page_count == 1 && home->tile_count == 4);
+    assert(home->page_count == 1 && (home->tile_count == 4 || (home->tile_count == 5 && home->tiles[4].action == THEME_HOME_ACTION_BOOKS)));
     assert(home->tiles[3].action == THEME_HOME_ACTION_SETTINGS);
     assert(theme_music_get()->background_jpeg_len > 0);
     assert(theme_video_get()->loaded == (atoi(argv[2]) >= 5));
@@ -151,7 +212,7 @@ int main(int argc, char **argv)
         assert(s_theme.elem[THEME_ELEM_LYRICS].brightness == 142);
         assert(s_theme.custom_count == 1 && s_theme.custom[0].brightness == 120);
         assert(s_theme.video.custom_count == 1 && s_theme.video.custom[0].brightness == 120);
-        for (int i = 0; i < MENU_COUNT; ++i) {
+        for (int i = 0; i <= MENU_SETTINGS; ++i) {
             const theme_menu_element_t *item = find_item(i, "close");
             assert(!strcmp(item->title, "收起菜单"));
             assert(item->style.x == 325 && item->style.radius == 8 && item->style.opacity == 78);

@@ -18,10 +18,11 @@
 
 #include "esp_log.h"
 #include "theme.h"
+#include "sys_diag.h"
 
 static const char *TAG = "theme";
 
-extern const char _binary_theme_json_start[];
+#include "app_resource.h"
 
 #define THEME_MAX_DEPTH       32
 #define THEME_MAX_JSON_BYTES  (2 * 1024 * 1024)
@@ -677,7 +678,7 @@ static const char *const s_video_elem_names[THEME_VIDEO_ELEM_COUNT] = {
 
 static const char *const s_home_action_ids[] = {
     "none", "filemgr", "music", "video", "settings",
-    "wifi", "bluetooth", "rescan", "about",
+    "wifi", "bluetooth", "rescan", "about", "books", "gallery", "transfer", "pet", "clock",
 };
 
 static bool is_fixed_elem_key(const char *key)
@@ -1351,7 +1352,7 @@ static bool parse_video_section(jnode_t *video, theme_music_t *out)
 }
 
 static theme_menu_t s_menus[MENU_COUNT];
-static const char *const menu_keys[MENU_COUNT] = {"musicMenu", "videoMenu", "quick", "settings"};
+static const char *const menu_keys[MENU_COUNT] = {"musicMenu", "videoMenu", "quick", "settings", "apps", "shelf", "readerMenu", "gallery", "viewer", "transfer"};
 
 const theme_menu_t *theme_menu_get(theme_menu_id_t id)
 {
@@ -1365,7 +1366,7 @@ static void menu_read_style(theme_menu_element_t *item, jnode_t *node)
     parse_elem_common(node, e, item->id, false, NULL, NULL);
     if (item->kind == MENU_BUTTON) {
         read_button_style(&e->button, node);
-        if (!strcmp(item->id, "wifiPower") || !strcmp(item->id, "btPower"))
+        if (!strcmp(item->id, "wifiPower") || !strcmp(item->id, "btPower") || strstr(item->id, "Value"))
             e->button.hide_title = false;
     }
     if (e->x + e->w > 460) e->x = 460 - e->w;
@@ -1378,10 +1379,10 @@ static void menu_read_style(theme_menu_element_t *item, jnode_t *node)
     if (active && active[0] == '#') item->active_color = parse_color(active);
 }
 
-/* 单一默认布局来源。即使 TF 卡主题早于 v6，也能构造四个菜单。 */
+/* 单一默认布局来源。即使 TF 卡主题早于 v6，也能构造应用和菜单。 */
 static void menu_defaults(void)
 {
-    jnode_t *root = jparse(_binary_theme_json_start);
+    jnode_t *root = jparse(resource_builtin("theme.json"));
     jnode_t *pages = jget(root, "pages");
     for (int i = 0; i < MENU_COUNT; ++i) {
         jnode_t *els = jget(jget(pages, menu_keys[i]), "elements");
@@ -1420,6 +1421,15 @@ static void menu_overrides(jnode_t *pages)
             for (int j = 0; j < m->count; ++j) {
                 theme_menu_element_t *item = &m->items[j];
                 menu_read_style(item, jget(els, item->id));
+                /* Never strand users on a full-screen app without an exit. */
+                if (i >= MENU_SHELF && !strcmp(item->id, "close")) {
+                    theme_elem_t *e = &item->style;
+                    if (!e->opacity) e->opacity = 100;
+                    if (e->w < 32) e->w = 32;
+                    if (e->h < 32) e->h = 32;
+                    if (e->x + e->w > 460) e->x = 460 - e->w;
+                    if (e->y + e->h > 460) e->y = 460 - e->h;
+                }
             }
         }
         ESP_LOGI(TAG, "%s: %d elements (%s)", menu_keys[i], m->count, els ? "theme" : "default");
@@ -1550,36 +1560,7 @@ done:
 
 static char *read_text_file(const char *path)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        return NULL;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    long sz = ftell(f);
-    if (sz <= 0 || sz > THEME_MAX_JSON_BYTES) {
-        fclose(f);
-        return NULL;
-    }
-    if (fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-    size_t n = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[n] = 0;
-    if (n != (size_t)sz) {
-        free(buf);
-        return NULL;
-    }
-    return buf;
+    return (char *)resource_read(path, THEME_MAX_JSON_BYTES, true, NULL);
 }
 
 static theme_music_t s_theme;
@@ -1602,7 +1583,7 @@ void theme_init(void)
         "/sdcard/theme.json",
         "/sdcard/theme/theme.json",
     };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+    for (size_t i = 0; !diag_safe() && i < sizeof(paths) / sizeof(paths[0]); i++) {
         char *text = read_text_file(paths[i]);
         if (!text) {
             continue;
@@ -1627,7 +1608,7 @@ void theme_init(void)
 
     set_defaults(&tmp);
     ESP_LOGI(TAG, "Trying embedded theme JSON");
-    if (load_from_text(_binary_theme_json_start, "embedded", &tmp, 7)) {
+    if (load_from_text(resource_builtin("theme.json"), "embedded", &tmp, 7)) {
         s_theme = tmp;
         ESP_LOGI(TAG, "Theme loaded from embedded default, btn=%dx%d, bg=%u bytes, home=%dx%d",
                  s_theme.btn_size, s_theme.btn_gap,

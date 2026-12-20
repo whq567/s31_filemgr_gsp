@@ -1,0 +1,39 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>S31 · 无线传输</title>
+<style>*{box-sizing:border-box}body{margin:6vh auto;padding:0 18px;max-width:760px;background:#101821;color:#eef6fa;font:16px/1.6 system-ui}section{padding:20px;background:#1a2736;border-radius:18px;margin:16px 0}button,input,select{font:inherit;border:0;border-radius:9px;padding:9px;margin:5px 2px;max-width:100%}button,select{cursor:pointer;background:#79dfcf;color:#102632}button:disabled{opacity:.45}small,output{color:#a9c7dc}progress{width:100%;accent-color:#79dfcf}form{display:flex;align-items:center;justify-content:space-between;border-top:1px solid #344457;padding:8px 0;gap:10px}span{overflow-wrap:anywhere}form button{flex:none}</style>
+<small>S31　/　TF CARD</small><h1>无线传输</h1>
+<section><input id="pin" type=password inputmode=numeric maxlength=8 placeholder="设备上的 8 位访问码" autocomplete=off>
+<select id="dir"><option>相册 · Pictures</option><option>音乐 · Music</option><option>视频 · Video</option><option>图书 · Books</option><option>根目录</option><option>DCIM</option><option>Photos</option></select><button id="refresh">连接 / 刷新</button>
+<p><small>仅在可信局域网内使用。传输期间请保持设备停留在无线传输页。同名文件不会覆盖。</small></p>
+<input type=file multiple id="files"><button id="send">上传</button><progress id="progress" max=100 value=0></progress>
+<output id="msg">请输入访问码</output></section>
+<section><h3>设备文件</h3><div id="list"></div></section>
+<script>
+const $=id=>document.getElementById(id), d=()=>$('dir').selectedIndex, say=s=>$('msg').textContent=s;
+const hex=s=>Array.from(new TextEncoder().encode(s),b=>b.toString(16).padStart(2,'0')).join('');
+function request(op,body=null){
+ return new Promise((resolve,reject)=>{
+ const x=new XMLHttpRequest(); x.open('POST','/'+op);x.setRequestHeader('X-S31',$('pin').value);
+ x.upload.onprogress=e=>{if(e.lengthComputable)$('progress').value=100*e.loaded/e.total};
+ x.onload=()=>x.status==200?resolve(x.responseText):reject(Error(x.responseText||'请检查访问码和网络'));
+ x.onerror=()=>reject(Error('连接中断，请检查设备'));x.send(body)
+ })}
+async function refresh(){
+ const folder=d();$('list').replaceChildren();say('正在读取…');
+ const data=await request('list?'+folder);let count=0;
+ for(const line of data.trim().split('\n')){if(!line)continue;
+ const [size,key]=line.split(' '),name=new TextDecoder().decode(Uint8Array.from(key.match(/../g),h=>parseInt(h,16)));
+ const row=document.createElement('form');row.method='post';row.action='/get?'+folder+key;
+ const label=document.createElement('span');label.textContent=name+' · '+(size/1048576).toFixed(2)+' MB';
+ const auth=document.createElement('input');auth.type='hidden';auth.name='pin';auth.value=$('pin').value;
+ const btn=document.createElement('button');btn.textContent='下载';row.append(label,auth,btn);$('list').append(row);count++}
+ say('共 '+count+' 个可传输文件')}
+async function run(fn){for(const id of ['send','refresh','dir','files','pin'])$(id).disabled=true;
+ try{await fn()}catch(e){say(e.message)}finally{for(const id of ['send','refresh','dir','files','pin'])$(id).disabled=false}}
+$('refresh').onclick=$('dir').onchange=()=>run(refresh);
+$('send').onclick=()=>run(async()=>{const files=Array.from($('files').files);if(!files.length)return say('请先选择文件');
+ for(const f of files){say('正在上传 '+f.name);await request('put?'+d()+hex(f.name),f)}
+ $('files').value='';await refresh();say('已上传 '+files.length+' 个文件')});
+$('dir').onchange=()=>{$('list').replaceChildren();$('files').accept=['.jpg,.jpeg,.png','.mp3,.wav,.flac','.avi,.mp4','.epub,.txt','.jpg,.jpeg,.png,.mp3,.wav,.flac,.avi,.mp4,.epub,.txt','.jpg,.jpeg,.png','.jpg,.jpeg,.png'][d()];if($('pin').value)run(refresh)};
+$('dir').onchange()
+</script></html>

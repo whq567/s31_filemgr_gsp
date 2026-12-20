@@ -23,6 +23,8 @@ void music_bt_disconnect(void);
 
 /** 是否已连接（含正在播放） */
 bool music_bt_connected(void);
+unsigned music_bt_retries(void);
+bool music_bt_is_current(const uint8_t *addr);
 
 /** 状态文本：未连接 / 连接中 / 已连接 / 播放中 */
 const char *music_bt_state_str(void);
@@ -30,3 +32,6 @@ const char *music_bt_state_str(void);
 #ifdef __cplusplus
 }
 #endif
+
+bool music_bt_connecting(void);
+bool music_bt_waiting(void);

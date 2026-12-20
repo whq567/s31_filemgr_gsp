@@ -151,6 +151,11 @@ typedef enum {
     THEME_HOME_ACTION_BLUETOOTH,
     THEME_HOME_ACTION_RESCAN,
     THEME_HOME_ACTION_ABOUT,
+    THEME_HOME_ACTION_BOOKS,
+    THEME_HOME_ACTION_GALLERY,
+    THEME_HOME_ACTION_TRANSFER,
+    THEME_HOME_ACTION_PET,
+    THEME_HOME_ACTION_CLOCK,
 } theme_home_action_t;
 
 typedef struct {
@@ -207,10 +212,10 @@ typedef struct {
 } theme_music_t;
 
 /* 菜单的控件类型、ID 和文案来自内嵌主题，TF 卡只覆盖样式。 */
-typedef enum { MENU_MUSIC, MENU_VIDEO, MENU_QUICK, MENU_SETTINGS, MENU_COUNT } theme_menu_id_t;
+typedef enum { MENU_MUSIC, MENU_VIDEO, MENU_QUICK, MENU_SETTINGS, MENU_APPS, MENU_SHELF, MENU_READER, MENU_GALLERY, MENU_VIEWER, MENU_TRANSFER, MENU_COUNT } theme_menu_id_t;
 typedef enum { MENU_PANEL, MENU_TEXT, MENU_BUTTON, MENU_SLIDER } theme_menu_kind_t;
 typedef struct {
-    char id[24], title[80];
+    char id[24], title[128];
     theme_menu_kind_t kind;
     theme_elem_t style;
     uint32_t active_color;

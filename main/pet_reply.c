@@ -1,5 +1,6 @@
 #include "pet.h"
 #include "pet_reply.h"
+#include "pet_spoken.h"
 #include "music_bt.h"
 #include "settings.h"
 #include <stdio.h>
@@ -20,23 +21,21 @@
 #define MAX_FRAMES (OUT_RATE * 12)
 #define GATEWAY_CONFIG "/sdcard/config/pet_gateway.txt"
 
-#define PROMPT(name) \
-    extern const uint8_t name##_start[] asm("_binary_" #name "_pcm_start"); \
-    extern const uint8_t name##_end[] asm("_binary_" #name "_pcm_end")
-PROMPT(feed);
-PROMPT(rest);
-PROMPT(pat);
-static const struct { const uint8_t *data, *end; const char *caption; } prompts[] = {
-    {feed_start, feed_end, "谢谢投喂，我吃饱啦。"},
-    {rest_start, rest_end, "我要休息一会儿。"},
-    {pat_start, pat_end, "被摸摸头，好开心呀。"},
+#include "app_resource.h"
+#include "sys_diag.h"
+static const char *const prompts[] = {
+    "谢谢投喂，我吃饱啦。",
+    "我要休息一会儿。",
+    "被摸摸头，好开心呀。",
 };
+
 
 static portMUX_TYPE audio_lock = portMUX_INITIALIZER_UNLOCKED;
 static unsigned audio_context;
 static uint8_t *owned_audio;
 static const uint8_t *read_pos;
 static size_t available;
+static unsigned mono_rate, mono_phase;
 static esp_tts_voice_t *voice;
 static esp_tts_handle_t tts;
 static esp_partition_mmap_handle_t voice_map;
@@ -68,6 +67,16 @@ void pet_reply_discard(unsigned generation)
     free(old);
 }
 
+void pet_reply_reap(void)
+{
+    // Never run the allocator in the A2DP callback.
+    portENTER_CRITICAL(&audio_lock);
+    uint8_t *done = available ? NULL : owned_audio;
+    if (done) { owned_audio = NULL; read_pos = NULL; }
+    portEXIT_CRITICAL(&audio_lock);
+    free(done);
+}
+
 bool pet_reply_playing(void)
 {
     portENTER_CRITICAL(&audio_lock);
@@ -81,7 +90,9 @@ int32_t pet_audio_read(uint8_t *buffer, int32_t length)
     if (length <= 0) return 0;
     portENTER_CRITICAL(&audio_lock);
     size_t count = available < (size_t)length ? available : (size_t)length;
-    if (count) {
+    if (count && mono_rate) {
+        count=pet_mono_read(&read_pos,&available,mono_rate,&mono_phase,buffer,length);
+    } else if (count) {
         memcpy(buffer, read_pos, count);
         read_pos += count;
         available -= count;
@@ -92,7 +103,7 @@ int32_t pet_audio_read(uint8_t *buffer, int32_t length)
     return length;
 }
 
-static bool publish(const uint8_t *data, size_t size, uint8_t *owned, unsigned generation)
+static bool publish(const uint8_t *data, size_t size, uint8_t *owned, unsigned generation, unsigned rate)
 {
     portENTER_CRITICAL(&audio_lock);
     bool use = audio_context == generation;
@@ -101,6 +112,8 @@ static bool publish(const uint8_t *data, size_t size, uint8_t *owned, unsigned g
         owned_audio = owned;
         read_pos = data;
         available = size;
+        mono_rate = rate;
+        mono_phase = 0;
     }
     portEXIT_CRITICAL(&audio_lock);
     free(old);
@@ -129,33 +142,20 @@ static bool tts_open(void)
     return tts != NULL;
 }
 
-bool pet_tts_probe(void)
+bool pet_reply_cloud(pet_wav_t wav, unsigned generation)
 {
-    if (!tts_open()) {
-        ESP_LOGW(TAG, "TTS voice partition unavailable");
+    if (!music_bt_connected()) {
+        free(wav.data);
         return false;
     }
-    bool ok = esp_tts_parse_chinese(tts, "小栀在这里。") != 0;
-    unsigned samples = 0, peak = 0;
-    if (ok) {
-        int count;
-        const int16_t *pcm;
-        while (samples < 160000 && (pcm = esp_tts_stream_play(tts, &count, 2)) && count > 0) {
-            for (int i = 0; i < count; ++i) {
-                unsigned amplitude = abs((int)pcm[i]);
-                if (amplitude > peak) peak = amplitude;
-            }
-            samples += count;
-        }
-    }
-    esp_tts_stream_reset(tts);
-    ESP_LOGI(TAG, "Local TTS probe samples=%u rate=%d peak=%u", samples, voice->sample_rate, peak);
-    return samples > 0 && peak > 0;
+    return publish(wav.data,wav.size,wav.data,generation,wav.rate);
 }
 
 static int16_t *synthesize(const char *text, size_t *frames_out)
 {
-    if (!tts_open() || !esp_tts_parse_chinese(tts, text)) return NULL;
+    char spoken[PET_REPLY_TEXT];
+    if (!pet_spoken(spoken,sizeof spoken,text) || !tts_open() ||
+        !esp_tts_parse_chinese(tts, spoken)) return NULL;
 
     int16_t *pcm = NULL;
     size_t capacity = 0, frames = 0;
@@ -213,22 +213,34 @@ bool pet_reply_say(const char *text, int fallback, unsigned generation)
 {
     if (!music_bt_connected()) return false;
     if (fallback >= 0 && fallback < sizeof(prompts) / sizeof(prompts[0]) &&
-        !strcmp(text, prompts[fallback].caption)) {
-        const uint8_t *data = prompts[fallback].data;
-        return publish(data, prompts[fallback].end - data, NULL, generation);
+        !strcmp(text, prompts[fallback])) {
+        size_t bytes = 0;
+        uint8_t *data = resource_prompt(fallback, &bytes);
+        if (data) return publish(data, bytes, data, generation, 0);
+        diag_event(DIAG_PROMPT_FALLBACK, fallback);
     }
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (settings_wifi_ready() && sta && esp_netif_is_netif_up(sta)) return false;
     size_t frames = 0;
     int16_t *pcm = synthesize(text, &frames);
+    if (tts) {
+        esp_tts_destroy(tts);
+        esp_tts_voice_set_free(voice);
+        esp_partition_munmap(voice_map);
+        tts=NULL;
+        voice=NULL;
+        tts_attempted=false;
+    }
     if (pcm) {
         ESP_LOGI(TAG, "Synthesized prompt frames=%u", (unsigned)frames);
-        return publish((const uint8_t *)pcm, frames * 4, (uint8_t *)pcm, generation);
+        return publish((const uint8_t *)pcm, frames * 4, (uint8_t *)pcm, generation, 0);
     }
     return false;
 }
 
 static bool gateway_config(char *url, char *token)
 {
-    FILE *file = fopen(GATEWAY_CONFIG, "r");
+    FILE *file = resource_open(GATEWAY_CONFIG);
     if (!file) return false;
     bool valid = true;
     char line[192];
@@ -256,8 +268,14 @@ const char *pet_gateway_prepare(pet_turn_t *turn, unsigned generation)
     if (!settings_wifi_ready() || !sta || esp_netif_get_ip_info(sta, &ip) != ESP_OK || !ip.ip.addr)
         return "请先连接无线网络";
     turn->url[0] = turn->token[0] = 0;
+    const char *error = pet_cloud_prepare(&turn->cloud);
+    if (error || turn->cloud) {
+        turn->generation = generation;
+        turn->session[0] = 0;
+        return error;
+    }
     if (!gateway_config(turn->url, turn->token)) return "请检查配置 pet_gateway.txt";
-    if (turn->generation != generation) {
+    if (turn->generation != generation || !turn->session[0]) {
         turn->generation = generation;
         snprintf(turn->session, sizeof(turn->session), "%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
     }

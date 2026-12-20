@@ -211,18 +211,24 @@ lv_obj_t *theme_menu_create(theme_menu_id_t id, lv_event_cb_t close)
     lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(root, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(root, close, LV_EVENT_CLICKED, NULL);
+    theme_menu_populate(root, id, close);
+    return root;
+}
+
+/* Populate an empty app container without changing its lifecycle or parent. */
+void theme_menu_populate(lv_obj_t *root, theme_menu_id_t id, lv_event_cb_t close)
+{
     const theme_menu_t *menu = theme_menu_get(id);
     for (int i = 0; i < menu->count; i++) {
         const theme_menu_element_t *item = &menu->items[i];
         lv_obj_t *obj = make_control(root, item);
         lv_obj_set_user_data(obj, (void *)item);
-        if (!strcmp(item->id, "close")) lv_obj_add_event_cb(obj, close, LV_EVENT_CLICKED, NULL);
+        if (close && !strcmp(item->id, "close")) lv_obj_add_event_cb(obj, close, LV_EVENT_CLICKED, NULL);
         int pos = 0;
         for (int j = 0; j < i; j++)
             if (menu->items[j].style.z <= item->style.z) ++pos;
         if (pos < i) lv_obj_move_to_index(obj, pos);
     }
-    return root;
 }
 
 lv_obj_t *theme_menu_item(lv_obj_t *root, const char *key)

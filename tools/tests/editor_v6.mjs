@@ -1,7 +1,6 @@
 // Run from the project root with Node 20+ and Edge, or set EDGE_PATH.
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import assert from "node:assert/strict";
 import {pathToFileURL} from "node:url";
 import {spawn} from "node:child_process";
@@ -38,7 +37,7 @@ async function exercise() {
     const json=await api.generateExportJson();
     const colored=JSON.parse(json);
     if (id==="aurora") presetFixture=colored;
-    check(colored.version===7 && Object.keys(colored.pages).length===7,id+" export");
+    check(colored.version===7 && Object.keys(colored.pages).length===13,id+" export");
     check(colored.pages.music.elements.background.fill.image.startsWith("data:image/jpeg"),id+" background");
     check(colored.pages.music.elements.background.fill.image!==base.pages.music.elements.background.fill.image,id+" unique style");
     for (const [page,d] of Object.entries(base.pages)) {
@@ -51,9 +50,35 @@ async function exercise() {
     click("#presetUndo");
     check(await api.generateExportJson()===defaults,id+" undo");
   }
+  for(const pg of ["apps","shelf","readerMenu","gallery","viewer","transfer"]) {
+    check(base.pages[pg].elements,"application page "+pg);
+  }
+  click("#openReaderStyle");
+  check($("readerStyle").open && !$("saveBookStyle").disabled,"reader dialog");
+  change("bookFg","#0d1117","input");
+  check($("saveBookStyle").disabled,"reader contrast");
+  change("bookFg","#e6edf3","input");
+  const saveURL=URL.createObjectURL,saveClick=HTMLAnchorElement.prototype.click;
+  let cfg;
+  URL.createObjectURL=b=>{cfg=b;return "blob:test"};
+  HTMLAnchorElement.prototype.click=()=>{};
+  click("#saveBookStyle");
+  URL.createObjectURL=saveURL;HTMLAnchorElement.prototype.click=saveClick;
+  const cfgText=await cfg.text();
+  check(cfgText.includes("crc=BE1147AE") && cfgText.endsWith("status=0\n"),"reader file");
+  const dtBook=new DataTransfer();
+  dtBook.items.add(new File([cfg],"books_reader.cfg"));
+  change("bookMargin",39,"input");
+  $("bookFile").files=dtBook.files;
+  await $("bookFile").onchange({target:$("bookFile")});
+  check($("bookMargin").value==="20","reader import");
+  click("#closeBookStyle");
+  const original=structuredClone(base);
+  for(const k of ["apps","shelf","readerMenu","gallery","viewer","transfer"]) delete original.pages[k];
+  check(api.sanitizeImportedTheme(original).state.readerMenu.elements.fontValue.h===59,"legacy app defaults");
   check(base.version===7,"schema");
-  check(Object.keys(base.pages).length===7,"tabs");
-  check(base.pages.home.pageCount===1 && Object.keys(base.pages.home.elements).length===4,"home");
+  check(Object.keys(base.pages).length===13,"tabs");
+  check(base.pages.home.pageCount===1 && Object.keys(base.pages.home.elements).length===5 && base.pages.home.elements.home_tile_5.action.id==="books","home");
   for(const [pg,page] of Object.entries(base.pages)) {
     tab(pg);
     for(const [id,el] of Object.entries(page.elements)) {
@@ -144,7 +169,7 @@ async function exercise() {
     for (const [id,e] of Object.entries(p.elements)) {
       check(e.brightness===(e.kind==="tap"?100:e.kind==="custom"?120:142),pg+"."+id+" roundtrip");
     }
-    if(p.elements.close) {
+    if(["quick","settings","musicMenu","videoMenu"].includes(pg)) {
       const b=p.elements.close;
       check(b.caption==="收起菜单" && b.x===325 && b.radius===8 && b.textColor==="#eeeeee" && b.fill.color==="#7196ab" && b.opacity===78,pg+" button "+JSON.stringify(b));
     }
@@ -172,7 +197,7 @@ async function exercise() {
   old.pages.home.pageCount=2;
   ["wifi","bluetooth","rescan","about"].forEach((id,i)=>{
     const t=structuredClone(old.pages.home.elements["home_tile_"+(i+1)]);
-    t.page=1;t.action.id=id;t.title=["无线网络","蓝牙","重新扫描","关于"][i];t.z=50+i*10;
+    t.y=i<2?60:236;t.h=160;t.page=1;t.action.id=id;t.title=["无线网络","蓝牙","重新扫描","关于"][i];t.z=50+i*10;
     t.fill.color=["#1f6feb","#bf8700","#1f883d","#6e7681"][i];
     old.pages.home.elements["home_tile_"+(i+5)]=t;
   });
@@ -354,6 +379,32 @@ async function exercise() {
   await runPetFileOperation(()=>click("#petPack"));
   check(downloads.has("momo-pet.zip"),"zip generated: "+$("petStatus").textContent);
   const petZip=await blobBase64(downloads.get("momo-pet.zip"));
+  document.body.dataset.testStage="toolbox";
+  click("#openDevices");
+  check(!$("deviceTools").hidden && $("petWorkspace").hidden,"device tools navigation");
+  check(document.querySelector('[data-local="flash"]').disabled,"offline host commands disabled");
+  click("#kitPictures");
+  const imageFiles=new DataTransfer();
+  for(let i=0;i<2;i++) imageFiles.items.add(new File([art],"试图.png",{type:"image/png"}));
+  $("kitFiles").files=imageFiles.files;
+  $("kitFiles").dispatchEvent(new Event("change"));
+  const readyImage=async()=>{
+    for(let i=0;i<70 && $("kitSave").disabled;i++)await new Promise(r=>setTimeout(r,25));
+    check(!$("kitSave").disabled,"conversion ready: "+$("kitStatus").textContent);
+  };
+  await readyImage();
+  click("#kitSave");
+  const jpeg=await createImageBitmap(downloads.get("试图_920x920.jpg"));
+  check(jpeg.width===920 && jpeg.height===920,"album preset");
+  jpeg.close();
+  await $("kitZip").onclick();
+  const zipText=await downloads.get("S31-images.zip").text();
+  check(zipText.includes("Pictures/试图_920x920_2.jpg"),"batch duplicate name handling");
+  $("kitPreset").value="portrait";$("kitPreset").onchange();
+  await readyImage();
+  check($("kitCanvas").width===220 && $("kitCanvas").height===170,"portrait preset");
+  await $("kitUse").onclick();
+  check(!$("petWorkspace").hidden && $("toolWorkspace").hidden,"transfer to pet");
   URL.createObjectURL=objectURL;
   HTMLAnchorElement.prototype.click=linkClick;
   await petUpload($("petJsonFile"),new File([downloads.get("pet.json")],"pet.json"));
@@ -382,9 +433,9 @@ function readStoredZip(zip) {
   return entries;
 }
 
-const root=fs.mkdtempSync(path.join(os.tmpdir(),"s31-preview-"));
 const build=path.resolve("build");
 fs.mkdirSync(build,{recursive:true});
+const root=fs.mkdtempSync(path.join(build,"s31-preview-"));
 const file=path.join(root,"test.html");
 let html=fs.readFileSync("tools/layout_editor.html","utf8");
 html=html.replace("<script>","<script>window.testErrors=[];window.onerror=msg=>testErrors.push(msg);")
@@ -394,7 +445,7 @@ fs.writeFileSync(file,html);
 const exe=process.env.EDGE_PATH || "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const profile=path.join(root,"profile");
 const url=pathToFileURL(file).href;
-const edge=spawn(exe,["--headless","--disable-gpu","--disable-background-networking","--no-first-run",
+const edge=spawn(exe,["--headless=new","--disable-gpu","--disable-background-networking","--no-first-run",
   "--no-default-browser-check","--remote-debugging-port=0","--user-data-dir="+profile,
   "--window-size=1300,960",url],{windowsHide:true,stdio:["ignore","ignore","pipe"]});
 let edgeError="";
@@ -405,7 +456,7 @@ let socket;
 try {
   const activePort=path.join(profile,"DevToolsActivePort");
   let page;
-  while (!page && Date.now()<deadline && edge.exitCode===null && edge.pid) {
+  while (!page && Date.now()<deadline && !edge.exitCode && edge.pid) {
     if (fs.existsSync(activePort)) {
       const port=Number(fs.readFileSync(activePort,"utf8").split(/\r?\n/)[0]);
       if (port) {
@@ -415,7 +466,7 @@ try {
     }
     if (!page) await delay(50);
   }
-  if (!page) throw new Error("Edge test page unavailable. "+edgeError);
+  if (!page) throw new Error("Edge test page unavailable. Exit "+edge.exitCode+" "+edgeError);
   socket=new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve,reject)=>{
     socket.addEventListener("open",resolve,{once:true});
@@ -455,6 +506,12 @@ try {
   if(result.error) throw new Error(result.error+" "+result.errors);
   const screenshot=await command("Page.captureScreenshot",{format:"png"});
   fs.writeFileSync(path.join(build,"settings-v6.png"),Buffer.from(screenshot.data,"base64"));
+  for(const workspace of ["openImages","openDevices"]){
+    await command("Runtime.evaluate",{expression:'document.getElementById("'+workspace+'").click();window.scrollTo(0,0)'});
+    await delay(180);
+    const shot=await command("Page.captureScreenshot",{format:"png"});
+    fs.writeFileSync(path.join(build,workspace+".png"),Buffer.from(shot.data,"base64"));
+  }
   fs.writeFileSync(path.join(build,"default-v6.json"),result.defaults);
   fs.writeFileSync(path.join(build,"preset-v7.json"),JSON.stringify(result.presetFixture));
   fs.writeFileSync(path.join(build,"edited-v6.json"), JSON.stringify(result.edited));
@@ -485,11 +542,16 @@ try {
   fs.writeFileSync(path.join(build,"theme_bytes.inc"),Array.from(Buffer.from(embedded)).join(",")+",");
   console.log("PASS "+result.checks+" checks + byte-identical embedded theme");
 } finally {
+  if(socket?.readyState===WebSocket.OPEN) {
+    socket.send(JSON.stringify({id:999999,method:"Browser.close"}));
+    await delay(700);
+  }
   socket?.close();
   if (edge.pid && edge.exitCode===null && edge.signalCode===null) {
     const exited=new Promise(resolve=>edge.once("exit",resolve));
     edge.kill();
     await exited;
   }
-  fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  try {fs.rmSync(root,{recursive:true,force:true,maxRetries:6,retryDelay:100});}
+  catch(err){console.warn("Temporary Edge profile still locked:",err.code);}
 }

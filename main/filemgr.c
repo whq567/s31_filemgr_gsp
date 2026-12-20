@@ -21,6 +21,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "app_resource.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "esp_heap_caps.h"
@@ -32,6 +33,8 @@
 #include "lvgl.h"
 #include "filemgr.h"
 #include "home.h"
+#include "app_router.h"
+#include "books.h"
 #include "driver/jpeg_decode.h"
 #include "esp_heap_caps.h"
 
@@ -707,7 +710,7 @@ static void show_text_file(const char *path, const char *name)
 {
     snprintf(s_text_name, sizeof(s_text_name), "%s", name);
 
-    FILE *fp = fopen(path, "r");
+    FILE *fp = resource_open(path);
     if (!fp) {
         show_info("无法打开", name);
         return;
@@ -833,7 +836,7 @@ static void show_text_file(const char *path, const char *name)
 /* 读 PNG 尺寸（IHDR），失败返回 false */
 static bool png_get_size(const char *path, uint32_t *w, uint32_t *h)
 {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         return false;
     }
@@ -1145,7 +1148,7 @@ static void show_jpeg_file(const char *path, const char *name)
     modal_close();
     free_img_buffers();
 
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         show_info("无法打开", name);
         return;
@@ -1537,6 +1540,10 @@ static void open_entry(int idx)
         static char path[PATH_MAX_LEN * 2];
         join_path(path, sizeof(path), s_cwd, s_entries[idx].name);
 
+        if (ext_is(path, ".epub") || ext_is(path, ".txt")) {
+            if (app_open(APP_BOOKS)) books_open_path(path);
+            return;
+        }
         if (is_text_file(s_entries[idx].name)) {
             show_text_file(path, s_entries[idx].name);
             return;
@@ -1585,7 +1592,7 @@ static void toolbar_cb(lv_event_t *e)
     const char *txt = lv_label_get_text(lv_obj_get_child(b, 0));
 
     if (strcmp(txt, "主页") == 0) {
-        home_show();      /* 隐藏文件管理器，回桌面 */
+        app_open(APP_HOME);
     } else if (strcmp(txt, "返回") == 0) {
         if (strcmp(s_cwd, MOUNT_POINT) != 0) {
             char *slash = strrchr(s_cwd, '/');

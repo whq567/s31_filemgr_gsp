@@ -19,7 +19,12 @@
 
 #include "lvgl.h"
 #include "home.h"
-#include "pet.h"
+#include "media_panel.h"
+#include "perf_monitor.h"
+#include "sys_diag.h"
+#include "app_router.h"
+#include "sensor_ui.h"
+#include "desk_clock.h"
 #include "filemgr.h"
 #include "settings.h"
 #include "music_ui.h"
@@ -40,8 +45,8 @@ LV_FONT_DECLARE(cjk_font_24);
 static lv_obj_t *s_home = NULL;
 static lv_obj_t *s_stat = NULL;
 static lv_obj_t *s_tv = NULL;
-static lv_obj_t *s_page_objs[THEME_HOME_MAX_PAGES];
-static lv_obj_t *s_dots[THEME_HOME_MAX_PAGES];
+static lv_obj_t *s_page_objs[THEME_HOME_MAX_PAGES+2];
+static lv_obj_t *s_dots[THEME_HOME_MAX_PAGES+2];
 static int s_page_count = 0;
 static int s_dot_count = 0;
 
@@ -65,16 +70,18 @@ static void set_cjk(lv_obj_t *o)
 static void stat_timer_cb(lv_timer_t *t)
 {
     (void)t;
-    if (!s_stat || (s_home && lv_obj_has_flag(s_home, LV_OBJ_FLAG_HIDDEN))) {
+    if (!s_stat || desk_clock_asleep() || (s_home && lv_obj_has_flag(s_home, LV_OBJ_FLAG_HIDDEN))) {
         return;
     }
-    int64_t up = esp_timer_get_time() / 1000000;
+    char local[6];
+    desk_clock_text(local);
     char buf[80];
-    snprintf(buf, sizeof(buf), "Wi-Fi %s  BT %s  %02d:%02d",
-             settings_wifi_ready() ? "开" : "关",
-             settings_bt_ready() ? "开" : "关",
-             (int)((up / 60) % 60), (int)(up % 60));
-    lv_label_set_text(s_stat, buf);
+    snprintf(buf, sizeof(buf), LV_SYMBOL_WIFI "%s  " LV_SYMBOL_BLUETOOTH "%s   %s",
+             settings_wifi_ready() ? "+" : "-",
+             settings_bt_ready() ? "+" : "-",
+             local);
+    if (strcmp(lv_label_get_text(s_stat), buf)) lv_label_set_text(s_stat, buf);
+    battery_icon_update();
 }
 
 static void about_close_cb(lv_event_t *e)
@@ -104,30 +111,40 @@ void home_show_about(void)
     int64_t up = esp_timer_get_time() / 1000000;
     char buf[512];
     snprintf(buf, sizeof(buf),
-             "S31 文件管理器 / 桌面\n\n"
+             "S31 文件管理器 / 桌面\n"
              "芯片: ESP32-S31\n"
              "ESP-IDF: v6.1.1\n"
              "内部 RAM 剩余: %u KB\n"
              "PSRAM 剩余: %.1f MB\n"
-             "开机时间: %02d:%02d:%02d\n\n"
-             "文件管理: 浏览 / 新建 / 重命名 / 移动 / 删除\n"
-             "预览: 文本分页、BMP/PNG、JPEG（含缩放）\n"
-             "设置: 亮度、Wi-Fi、蓝牙、存储重扫",
+             "开机时间: %02d:%02d:%02d\n"
+             "复位原因: %s\n"
+             "启动模式: %s\n"
+             "诊断日志: %s",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / (1024.0 * 1024.0),
-             (int)(up / 3600), (int)((up / 60) % 60), (int)(up % 60));
+             (int)(up / 3600), (int)((up / 60) % 60), (int)(up % 60),
+             diag_reset(), diag_safe() ? "安全模式" : "正常", diag_status());
 
     lv_obj_t *l = lv_label_create(m);
     lv_label_set_text(l, buf);
     lv_obj_set_style_text_color(l, C_TEXT, 0);
     lv_obj_set_width(l, 420);
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(l, 333);
     lv_obj_align(l, LV_ALIGN_TOP_LEFT, 4, 40);
 
     lv_obj_t *close = lv_btn_create(m);
     lv_obj_set_size(close, 120, 50);
     lv_obj_set_style_bg_color(close, lv_color_hex(0x21262d), 0);
-    lv_obj_align(close, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_align(close, LV_ALIGN_BOTTOM_RIGHT, -34, 0);
+    lv_obj_t *perf = lv_btn_create(m);
+    lv_obj_set_size(perf, 190, 50);
+    lv_obj_align(perf, LV_ALIGN_BOTTOM_LEFT, 34, 0);
+    lv_obj_set_style_bg_color(perf, lv_color_hex(0x17685B), 0);
+    lv_obj_add_event_cb(perf, perf_show, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *pl = lv_label_create(perf);
+    lv_label_set_text(pl, "性能监视器");
+    lv_obj_center(pl);
     lv_obj_t *cl = lv_label_create(close);
     lv_label_set_text(cl, "关闭");
     lv_obj_center(cl);
@@ -141,33 +158,46 @@ static void tile_action_cb(lv_event_t *e)
     theme_home_action_t action = (theme_home_action_t)(intptr_t)lv_event_get_user_data(e);
     switch (action) {
     case THEME_HOME_ACTION_FILEMGR:
-        home_hide();
-        filemgr_show();
+        app_open(APP_FILES);
         break;
     case THEME_HOME_ACTION_MUSIC:
-        home_hide();
-        music_ui_show();
+        app_open(APP_MUSIC);
+        break;
+    case THEME_HOME_ACTION_BOOKS:
+        app_open(APP_BOOKS);
+        break;
+    case THEME_HOME_ACTION_GALLERY:
+        app_open(APP_GALLERY);
+        break;
+    case THEME_HOME_ACTION_TRANSFER:
+        app_open(APP_TRANSFER);
+        break;
+    case THEME_HOME_ACTION_PET:
+        app_open(APP_PET);
+        break;
+    case THEME_HOME_ACTION_CLOCK:
+        lv_obj_set_tile_id(s_tv, s_page_count - 1, 0, LV_ANIM_OFF);
         break;
     case THEME_HOME_ACTION_VIDEO:
-        home_hide();
-        video_ui_show();
+        app_open(APP_VIDEO);
         break;
     case THEME_HOME_ACTION_SETTINGS:
-        settings_open_system();
+        app_open(APP_SETTINGS);
         break;
     case THEME_HOME_ACTION_WIFI:
-        settings_open_wifi();
+        app_open(APP_WIFI);
         break;
     case THEME_HOME_ACTION_BLUETOOTH:
-        settings_open_bt();
+        app_open(APP_BT);
         break;
     case THEME_HOME_ACTION_RESCAN:
-        home_hide();
-        filemgr_show();
+        if (!app_open(APP_FILES)) break;
         filemgr_rescan();
+        music_ui_rescan();
+        video_ui_rescan();
         break;
     case THEME_HOME_ACTION_ABOUT:
-        home_show_about();
+        app_open(APP_ABOUT);
         break;
     default:
         break;
@@ -201,9 +231,15 @@ static bool add_tile_art(lv_obj_t *btn, const theme_home_tile_t *t)
         lv_mem_free(rgba);
         return false;
     }
+    /* Old four-tile themes store full-height PNGs, sometimes with baked-in
+     * captions. Sample whole rows into the shorter button instead of clipping. */
+    unsigned source_h = h;
+    lv_coord_t target = lv_obj_get_style_height(btn, LV_PART_MAIN);
+    if (target > 0 && (unsigned)target < h) h = target;
     for (unsigned i = 0; i < w*h; ++i) {
-        lv_color_t color = lv_color_make(rgba[4*i], rgba[4*i+1], rgba[4*i+2]);
-        uint8_t alpha = rgba[4*i+3];
+        unsigned src = ((i / w) * source_h / h) * w + i % w;
+        lv_color_t color = lv_color_make(rgba[4*src], rgba[4*src+1], rgba[4*src+2]);
+        uint8_t alpha = rgba[4*src+3];
         memcpy(rgba+3*i, &color, 2);
         rgba[3*i+2] = alpha;
     }
@@ -278,6 +314,33 @@ static lv_obj_t *create_home_tile(lv_obj_t *parent, const theme_home_tile_t *t)
     return btn;
 }
 
+static bool needs_reading_tile(const theme_home_t *home)
+{
+    for (int i = 0; i < home->tile_count; ++i)
+        if (home->tiles[i].action == THEME_HOME_ACTION_BOOKS && home->tiles[i].opacity > 0)
+            return false;
+    return true;
+}
+
+static bool legacy_grid(const theme_home_t *home)
+{
+    if (home->tile_count != 4 || !needs_reading_tile(home)) return false;
+    unsigned cells = 0;
+    for (int i = 0; i < 4; ++i) {
+        const theme_home_tile_t *t = &home->tiles[i];
+        if (t->page || t->w < 180 || t->w > 220 || t->h < 136 ||
+            t->y < 40 || (t->y > 80 && t->y < 210) || t->y > 260) return false;
+        cells |= 1u << ((t->x >= 220) + 2 * (t->y >= 210));
+    }
+    return cells == 15;
+}
+
+static const theme_home_tile_t reading_tile = {
+    .x = 12, .y = 356, .w = 436, .h = 76, .radius = 22, .opacity = 100,
+    .brightness = 100, .fill_color = 0x22534d, .text_color = 0xffffff,
+    .title = "阅读", .action = THEME_HOME_ACTION_BOOKS,
+};
+
 static void build_home_pages(const theme_home_t *home)
 {
     for (int p = 0; p < s_page_count; p++) {
@@ -289,6 +352,8 @@ static void build_home_pages(const theme_home_t *home)
         lv_obj_set_style_radius(page, 0, 0);
         lv_obj_set_style_pad_all(page, 0, 0);
 
+        bool compact = p == 0 && legacy_grid(home);
+        if (compact) create_home_tile(page, &reading_tile);
         home_tile_item_t items[THEME_HOME_MAX_TILES];
         int n = 0;
         for (int i = 0; i < home->tile_count; i++) {
@@ -300,6 +365,10 @@ static void build_home_pages(const theme_home_t *home)
                 break;
             }
             items[n].obj = create_home_tile(page, t);
+            if (compact) {
+                lv_obj_set_y(items[n].obj, t->y < 210 ? 52 : 204);
+                lv_obj_set_height(items[n].obj, 136);
+            }
             items[n].z = t->z;
             n++;
         }
@@ -374,10 +443,35 @@ static void build_page_dots(void)
     update_dots(0);
 }
 
+static lv_obj_t *wall;
+static lv_img_dsc_t background;
+void home_wallpaper(void *pixels)
+{
+    if(wall) {
+        lv_img_cache_invalidate_src(&background);
+        lv_obj_del(wall);
+        wall=NULL;
+        free((void*)background.data);
+        background.data=NULL;
+    }
+    if(!pixels) return;
+    background=(lv_img_dsc_t){.header.cf=LV_IMG_CF_TRUE_COLOR,.header.w=460,.header.h=460,
+        .data_size=460*460*2,.data=pixels};
+    wall=lv_img_create(s_home);
+    lv_img_set_src(wall,&background);
+    lv_obj_clear_flag(wall,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_move_background(wall);
+}
+
+static void media_open(lv_event_t *e)
+{
+    app_open((app_id_t)(intptr_t)lv_event_get_user_data(e));
+}
+
 static void open_pet_cb(lv_event_t *event)
 {
     (void)event;
-    pet_open();
+    if (!app_open(APP_PET)) ESP_LOGW(TAG, "桌宠启动失败");
 }
 
 void home_init(void)
@@ -413,14 +507,9 @@ void home_init(void)
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *title = lv_label_create(bar);
-    lv_label_set_text(title, "S31 桌面");
-    lv_obj_set_style_text_color(title, C_ACCENT, 0);
-    lv_obj_align(title, LV_ALIGN_LEFT_MID, 10, 0);
-
     lv_obj_t *pet = lv_btn_create(bar);
-    lv_obj_set_size(pet, 84, 34);
-    lv_obj_align(pet, LV_ALIGN_LEFT_MID, 114, 0);
+    lv_obj_set_size(pet, 66, 34);
+    lv_obj_align(pet, LV_ALIGN_LEFT_MID, 50, 0);
     lv_obj_set_style_bg_color(pet, lv_color_hex(0x463454), 0);
     lv_obj_t *pet_label = lv_label_create(pet);
     lv_label_set_text(pet_label, "桌宠");
@@ -428,9 +517,11 @@ void home_init(void)
     lv_obj_add_event_cb(pet, open_pet_cb, LV_EVENT_CLICKED, NULL);
 
     s_stat = lv_label_create(bar);
+    lv_obj_set_style_text_font(s_stat, &lv_font_montserrat_16, 0);
     lv_label_set_text(s_stat, "");
     lv_obj_set_style_text_color(s_stat, C_MUTED, 0);
-    lv_obj_align(s_stat, LV_ALIGN_RIGHT_MID, -8, 0);
+    lv_obj_align(s_stat, LV_ALIGN_LEFT_MID, 198, 0);
+    battery_icon_create(bar);
 
     /* 全屏 Tileview：应用页面左右滑动切换；磁贴坐标为屏幕坐标。 */
     s_tv = lv_tileview_create(s_home);
@@ -444,6 +535,27 @@ void home_init(void)
     lv_obj_move_background(s_tv);   /* 置于状态栏之下 */
 
     build_home_pages(home);
+    lv_obj_t *extras=lv_tileview_add_tile(s_tv,s_page_count,0,LV_DIR_HOR);
+    s_page_objs[s_page_count++]=extras;
+    lv_obj_clear_flag(extras,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(extras,LV_OPA_TRANSP,0);
+    lv_obj_set_style_pad_all(extras,0,0);
+    lv_obj_set_style_border_width(extras,0,0);
+    theme_menu_populate(extras, MENU_APPS, NULL);
+    theme_menu_bind(extras, "gallery", media_open, APP_GALLERY);
+    theme_menu_bind(extras, "transfer", media_open, APP_TRANSFER);
+    if (needs_reading_tile(home) && !legacy_grid(home)) create_home_tile(extras, &reading_tile);
+    FILE *wp=fopen("/sdcard/config/gallery.rgb","rb");
+    if(wp) {
+        size_t size=460*460*2;
+        void *data=heap_caps_malloc(size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(data && fread(data,1,size,wp)==size && fgetc(wp)==EOF) home_wallpaper(data);
+        else free(data);
+        fclose(wp);
+    }
+    lv_obj_t *clock_page = lv_tileview_add_tile(s_tv, (uint8_t)s_page_count, 0, LV_DIR_LEFT);
+    s_page_objs[s_page_count++] = clock_page;
+    desk_clock_init(s_home, bar, s_tv, clock_page);
     lv_obj_set_tile_id(s_tv, 0, 0, LV_ANIM_OFF);
     build_page_dots();
 
@@ -454,7 +566,6 @@ void home_init(void)
 
     /* 初始显示桌面，文件管理器隐藏 */
     filemgr_hide();
-    pet_init();
     ESP_LOGI(TAG, "桌面已创建: %d 页, %d 磁贴", s_page_count, home ? home->tile_count : 0);
 }
 
@@ -462,10 +573,10 @@ void home_show(void)
 {
     if (s_home) {
         lv_obj_clear_flag(s_home, LV_OBJ_FLAG_HIDDEN);
+        lv_disp_trig_activity(NULL);
         lv_obj_move_foreground(s_home);
         stat_timer_cb(NULL);   /* 回到桌面立即刷新一次状态栏 */
     }
-    filemgr_hide();
 }
 
 void home_hide(void)

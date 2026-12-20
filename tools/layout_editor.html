@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>S31 播放器界面布局调整器</title>
+<title>S31 工作台 · 界面、桌宠和设备工具</title>
 <style>
   :root{
     --bg:#060913; --panel:#0d1324; --panel-2:#111830;
@@ -118,6 +118,10 @@
   .kind-menuButton,.kind-menuPanel,.kind-menuText,.kind-menuSlider{border:0}
   .kind-menuButton .lab,.kind-menuText .lab{inset:0;display:flex;align-items:center;justify-content:center;font-size:22px;white-space:nowrap;text-shadow:none}
   .kind-menuText .lab{justify-content:flex-start}
+  #stage[data-page-name=transfer] .kind-menuText .lab,
+  #stage [data-id=pageValue] .lab,#stage[data-page-name=readerMenu] [data-id=titleValue] .lab{justify-content:center;text-align:center;white-space:pre-line}
+  #stage [data-id=batteryValue] .lab{justify-content:flex-end}
+  #stage [data-id=area]::before{content:"照片显示区";display:grid;place-items:center;height:100%;color:#9daabd}
   .kind-menuSlider:before{content:"";display:block;width:65%;height:100%;border-radius:inherit;background:var(--track)}
   .kind-menuSlider:after{content:"";position:absolute;top:0;left:calc(65% - 8px);height:100%;aspect-ratio:1;border-radius:50%;background:white}
   .locked{cursor:default}
@@ -283,7 +287,81 @@
 <nav class="workspaces" aria-label="工作区">
   <button id="openLayout" type="button" aria-pressed="true">界面布局</button>
   <button id="openPet" type="button" aria-pressed="false">桌宠</button>
+  <button id="openImages" type="button" aria-pressed="false">图片转换</button>
+  <button id="openDevices" type="button" aria-pressed="false">设备工具</button>
 </nav>
+<meta name="s31-host" content="S31_LOCAL_ONLY">
+<style>
+.workspaces{flex-wrap:wrap}
+#toolWorkspace{max-width:1180px;margin:auto;padding:24px}
+#toolWorkspace h1{font-size:25px;margin:0 0 6px}
+#toolWorkspace h2{font-size:17px;margin:0 0 10px}
+#toolWorkspace p{color:var(--muted);margin:6px 0 15px;line-height:1.7}
+#toolWorkspace .kit-grid{display:grid;grid-template-columns:minmax(0,1.22fr) minmax(320px,1fr);gap:16px}
+#toolWorkspace article,.kit-note{padding:19px;border-radius:17px;background:var(--panel);border:1px solid var(--line-2);min-width:0}
+#toolWorkspace .kit-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+#toolWorkspace label{display:grid;gap:5px;color:#c2ccea;flex:1;min-width:100px}
+#toolWorkspace :is(input,select){width:100%;min-width:0;accent-color:var(--accent)}
+#toolWorkspace input[type=color]{height:36px}
+#toolWorkspace .kit-note{margin:12px 0 18px;color:var(--accent-2);overflow-wrap:anywhere}
+#toolWorkspace [data-error=true]{color:var(--warn)}
+#toolWorkspace .kit-stage{display:grid;place-items:center;height:clamp(260px,43vh,500px);border-radius:13px;border:1px dashed #566397;background:repeating-conic-gradient(#161d36 0 25%,#11172b 0 50%) 50%/22px 22px;cursor:pointer}
+#toolWorkspace .kit-stage.dragging{outline:2px solid var(--accent-2)}
+#kitCanvas{max-width:100%;max-height:100%;object-fit:contain;min-height:0;min-width:0}
+#kitDrop span{text-align:center;color:#bec9ed}
+#kitQueue{max-height:130px;overflow:auto;display:grid;gap:4px}
+#kitQueue button{text-align:left;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+#kitQueue [aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent)}
+#toolWorkspace output{display:block;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0}
+@media(max-width:760px){#toolWorkspace .kit-grid{grid-template-columns:1fr}#toolWorkspace{padding:12px}.workspaces{padding:10px}}
+</style>
+<main id="toolWorkspace" hidden>
+<section id="imageTools">
+<h1>图片转换</h1><p>在浏览器本地处理，原图保持不变。预览区显示当前图片的输出构图。</p>
+<div class="kit-grid">
+<article>
+<div class="kit-row"><button id="kitPick" class="primary">选择图片</button><button id="kitClear">清空</button><span id="kitCount">尚未选择</span></div>
+<input type="file" id="kitFiles" accept="image/jpeg,image/png,image/webp,image/bmp" hidden multiple>
+<div class="kit-stage" id="kitDrop" role="button" tabindex="0" aria-label="选择或拖入图片">
+<span id="kitEmpty"><b>拖入多张图片，或点击选择</b><br>JPG · PNG · WebP · BMP</span>
+<canvas id="kitCanvas" hidden></canvas></div>
+<output id="kitInfo" aria-live="polite"></output><div id="kitQueue"></div>
+</article>
+<article>
+<h2>输出到设备</h2>
+<label>用途<select id="kitPreset"><option value="album">相册 · 920 × 920（适合放大）</option><option value="wall">桌面壁纸 · 460 × 460</option><option value="video">视频背景 · 460 × 340</option><option value="portrait">桌宠立绘 · 220 × 170</option><option value="icon">按键图案 · 96 × 96</option><option value="custom">自定义尺寸</option></select></label>
+<div class="kit-row"><label>宽度 px<input id="kitW" type="number" min="1" max="3000" value="920"></label><label>高度 px<input id="kitH" type="number" min="1" max="3000" value="920"></label>
+<label>格式<select id="kitFormat"><option value="jpeg">JPEG</option><option value="png">PNG</option></select></label></div>
+<div class="kit-row"><label>构图<select id="kitFit"><option value="fit">等比完整 · 补边</option><option value="cover">等比铺满 · 裁切</option><option value="stretch">拉伸至画布</option></select></label>
+<label>旋转<select id="kitRotate"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select></label></div>
+<div class="kit-row"><label>水平位置<input id="kitX" type="range" min="0" max="100" value="50"></label><label>垂直位置<input id="kitY" type="range" min="0" max="100" value="50"></label></div>
+<div class="kit-row"><label>底色<input id="kitBg" type="color" value="#101821"></label><label id="kitQRow"><span id="kitQText">JPEG 质量 88%</span><input type="range" id="kitQuality" min="30" max="100" value="88"></label><label hidden id="kitARow">透明处理<select id="kitAlpha"><option value="keep">保留透明</option><option value="fill">填充底色</option></select></label></div>
+<div class="kit-row" id="kitPoseRow" hidden><label>替换角色状态<select id="kitPose"></select></label><button id="kitUse">应用到桌宠</button></div>
+<p id="kitHint"></p>
+<div class="kit-row"><button id="kitSave" class="primary" disabled>下载当前图片</button><button id="kitZip" disabled>批量导出 ZIP</button></div>
+<output id="kitStatus" aria-live="polite"></output>
+<p>相册和壁纸可通过无线传输上传至 Pictures，再从相册选择「壁纸」。按键图案和视频背景可在界面布局中导入。</p>
+</article></div></section>
+<section id="deviceTools" hidden>
+<h1>设备工具</h1>
+<div id="hostNote" class="kit-note"></div>
+<output id="hostStatus" aria-live="polite"></output>
+<div class="kit-grid">
+<article><h2>视频转换</h2><p>调用本机 FFmpeg，适配 460 × 340 播放区。MJPEG AVI 支持自动分段，MP4 兼容模式为 12 fps。</p>
+<div class="kit-row"><label>输出<select id="kitMode"><option value="avi">MJPEG AVI</option><option value="mp4">H.264 MP4</option><option value="both">两种格式</option></select></label>
+<label>AVI 帧率<select id="kitFps"><option>30</option><option>25</option><option>24</option><option>20</option></select></label>
+<label>分段 MiB<input type="number" id="kitSize" min="1" max="4095" value="3800"></label></div>
+<div class="kit-row"><button class="primary" data-local="video">选择视频并转换</button><button data-local="status">查看任务状态</button></div><p>输出在源视频旁。转换前请检查同名输出文件。</p></article>
+<article><h2>无线传输</h2><p>设备与电脑连接同一可信局域网，打开设备上的「无线传输」。填写屏幕显示的 IPv4 地址，在打开的传输页输入访问码。</p>
+<label>设备地址<input type="text" id="kitIp" placeholder="192.168.1.20:8080"></label><div class="kit-row"><button class="primary" id="kitConnect">打开传输页 ↗</button></div><p>使用 HTTP 明文连接，退出设备传输页后服务关闭。</p></article>
+<article><h2>TF 卡系统设置</h2><p>选择读卡器中的 TF 卡根目录。备份亮度、音量、播放记录、自动调光、待机时长和录音时长等设置。写入前备份原文件。</p>
+<div class="kit-row"><button data-local="export">导出 JSON</button><button data-local="import">导入备份</button><button data-local="reset">恢复默认设置</button></div></article>
+<article><h2>桌宠对话</h2><p>连接电脑网关、模拟接收语音，或为设备直连云端生成配置。密钥只在原配置程序中填写。</p>
+<div class="kit-row"><button data-local="gateway">启动网关</button><button data-local="mock">模拟接收</button><button data-local="cloud">云端配置</button></div></article>
+<article><h2>应用固件</h2><p>使用项目 build 目录中已编译的应用镜像。仅写入应用分区，波特率 921600。请核对设备和端口，写入前需在电脑上确认。</p>
+<div class="kit-row"><label>串口<input type="text" id="kitPort" value="COM3"></label><button data-local="flash">确认烧录…</button></div></article>
+<article><h2>现有资源</h2><p>布局和角色包仍可独立编辑。工作区之间切换保留未导出的修改。</p><div class="kit-row"><button id="kitLayout">界面布局</button><button id="kitPet">桌宠角色卡</button><button id="kitPictures">图片转换</button></div></article>
+</div></section></main>
 <div class="app" id="layoutWorkspace">
   <div class="left">
     <header class="topbar-app">
@@ -293,7 +371,7 @@
         </div>
         <div>
           <h1>S31 布局工作台</h1>
-          <p>播放器界面布局调整器 · 主题 v7</p>
+          <p>设备界面布局调整器 · 主题 v7</p>
         </div>
       </div>
       <span class="topbar-note">实时预览 · 导出 theme.json</span>
@@ -307,6 +385,13 @@
       <button data-page="videoMenu"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 10 8 5.5l4.5 4.5"/></svg><span>视频上拉</span></button>
       <button data-page="quick"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6 8 10.5 12.5 6"/></svg><span>下拉面板</span></button>
       <button data-page="settings"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 5h11M2.5 11h11"/><circle cx="6" cy="5" r="1.7" fill="currentColor" stroke="none"/><circle cx="10" cy="11" r="1.7" fill="currentColor" stroke="none"/></svg><span>设置二级页</span></button>
+      <button data-page="apps"><span>应用磁贴</span></button>
+      <button data-page="shelf"><span>书架</span></button>
+      <button data-page="readerMenu"><span>阅读上拉</span></button>
+      <button id="openReaderStyle" type="button" aria-haspopup="dialog">正文外观</button>
+      <button data-page="gallery"><span>相册</span></button>
+      <button data-page="viewer"><span>看图</span></button>
+      <button data-page="transfer"><span>无线传输</span></button>
     </nav>
 
     <div class="toolbar">
@@ -1167,7 +1252,8 @@
   }
 };
 
-  const MENU_PAGES = ["musicMenu", "videoMenu", "quick", "settings"];
+  const APP_PAGES = ["apps", "shelf", "readerMenu", "gallery", "viewer", "transfer"];
+  const MENU_PAGES = [...APP_PAGES, "musicMenu", "videoMenu", "quick", "settings"];
   function menuPage(pg) { return MENU_PAGES.includes(pg); }
   function mediaPage(pg) { return pg === "music" || pg === "video"; }
 
@@ -1333,6 +1419,61 @@
     }
     function option(id,name,x,y,w) {
       button(id,name,x,y,w,44).activeColor="#1f5091";
+    }
+    if (APP_PAGES.includes(pg)) {
+      const blue="#26394d", teal="#146e69", muted="#8b949e";
+      const panel=(key,x,y,w,h,c,r=0)=>add(key,"menuPanel",key==="panel"?"背景":"面板",x,y,w,h,c,r);
+      const text=(key,name,x,y,w,h=32,color="#e6edf3")=>add(key,"menuText",name,x,y,w,h,null,0,color);
+      if(pg==="apps"){
+        button("gallery","相册",30,120,192,202,"#305478");
+        button("transfer","无线传输",238,120,192,202,"#17675f");
+      }else if(pg==="readerMenu"){
+        panel("top",10,8,440,108,"#161b22",14);
+        panel("bottom",10,174,440,278,"#161b22",14);
+        text("timeValue","12:30",24,14,69);
+        text("titleValue","山间来信",96,14,208);
+        text("batteryValue","电量 85%",310,14,126);
+        text("progressValue","第 3 章 · 竹林",24,46,412);
+        text("pagesValue","本章 5 / 16 页",24,78,412);
+        ["prev","toc","fontValue","next","shelf","home","appearance","close"].forEach((k,i)=>
+          button(k,["上一页","目录","字号+","下一页","书架","主页","外观","关闭"][i],18+108*(i%4),182+67*Math.floor(i/4),100,59));
+        button("marks","书签",18,316,132,59);
+        button("chapter","章节搜索",158,316,140,59);
+        button("search","全文搜索",306,316,136,59);
+        button("autoValue","自动翻页 · 关",18,383,424,59);
+      }else{
+        panel("panel",0,0,460,460,pg==="shelf"?"#0d1117":"#101821");
+        if(pg==="shelf"){
+          button("close","主页",12,8,84,40);text("heading","图书",112,12,160);
+          button("refresh","刷新",364,8,84,40);
+          text("noteValue","共 12 本",16,54,428,30,muted);
+          ["全部","最近阅读","收藏"].forEach((name,i)=>{
+            const x=8+150*i;
+            button("tab"+i,name,x,88,144,40).activeColor="#1f5091";
+            button("book"+i+"Value","书籍 "+(i+1),x,134,144,216,["#29425b","#384858","#344c48"][i]);
+            button("star"+i+"Value","☆ 收藏",x,354,144,42);
+          });
+          button("prev","上页",8,403,116,44);button("next","下页",336,403,116,44);
+          text("pageValue","1 / 4",126,410,208,34,muted);
+        }else if(pg==="gallery"){
+          button("close","主页",8,6,86,46,blue);button("refresh","刷新",100,6,86,46,blue);
+          button("reset","恢复壁纸",308,6,144,46,blue);text("heading","相册",206,16,94);
+          for(let i=0;i<6;i++)button("pic"+i+"Value","照片 "+(i+1),8+i%3*150,60+Math.floor(i/3)*171,144,165,blue);
+          button("prev","上页",8,406,100,46,blue);button("next","下页",352,406,100,46,blue);
+          text("pageValue","1 / 4 · 24",115,416,230);
+        }else if(pg==="viewer"){
+          button("close","返回",6,6,82,44,blue);text("titleValue","1/24  春日.jpg",98,14,346);
+          panel("area",0,54,460,346,"#121d27").name="照片显示区";
+          ["prev","next","zoomValue","slideValue","wall"].forEach((k,i)=>button(k,["上张","下张","1x","播放","壁纸"][i],4+91*i,406,86,48,i>=3?teal:blue));
+        }else{
+          text("heading","无线传输",107,22,246);button("close","返回",12,10,82,48,blue);
+          text("bodyValue","连接 Wi-Fi 后开启传输",11,100,438,100);
+          text("statusValue","等待浏览器连接",12,208,436,40);
+          button("actionValue","开启传输",90,266,280,60,teal);
+          text("hintValue","同一可信局域网 · HTTP 明文\n浏览器输入上方地址及访问码\n退出或空闲十分钟后关闭",6,346,448,108);
+        }
+      }
+      return {elements};
     }
     if (pg === "settings") {
       return {elements: SYSTEM_SETTINGS_ELEMENTS};
@@ -1525,7 +1666,7 @@
   function solidFill(c) { return { type: "solid", color: c }; }
   function gradFill(c1, c2, angle) { return { type: "gradient", c1: c1, c2: c2, angle: angle === undefined ? 180 : angle }; }
 
-  /* 把一份“风格令牌”展开成七个页面（音乐/视频/首页/四个菜单页）的样式补丁。
+  /* 把一份“风格令牌”展开成各个页面的样式补丁。
    * 按钮类元素（磁贴、菜单按钮、图标键、三键）的渐变角只取 0/90/180/270，与编辑器下拉选项一致。 */
   function buildPresetPatch(t) {
     var P = { music: {}, video: {}, home: {}, quick: {}, musicMenu: {}, videoMenu: {}, settings: {} };
@@ -1596,6 +1737,20 @@
       about: { fill: clone(t.sAbout), radius: mr(R.btn, 13), textColor: t.sText, opacity: 100 },
       openQuick: { fill: solid(t.sClose), radius: mr(R.btn, 13), textColor: t.btnText, opacity: 100 }
     });
+    P.home.home_tile_5=clone(P.home.home_tile_2);
+    for(const pg of APP_PAGES){
+      P[pg]={};
+      for(const [key,el] of Object.entries(BASE[pg].elements)){
+        const patch=P[pg][key]={};
+        if(el.kind==="menuPanel") patch.fill=solid(t.sPanel);
+        if(el.kind==="menuText") patch.textColor=t.sHeading;
+        if(el.kind==="menuButton"){
+          patch.fill=pg==="apps"?clone(key==="gallery"?t.sWifi:t.sBt):solid(t.btn);
+          patch.textColor=t.btnText;
+          if(el.activeColor)patch.activeColor=t.active;
+        }
+      }
+    }
     return P;
   }
 
@@ -1950,9 +2105,26 @@
       undo.textContent = presetUndoStack.length ? "撤销换肤 (" + presetUndoStack.length + ")" : "撤销换肤";
     }
   }
+  addReadingTile(BASE.home);
   var CLASSIC_BASE = clone(BASE);
   STYLE_PRESETS.forEach(function (p) { p.patch = p.classic ? buildClassicPatch() : buildPresetPatch(p.theme); });
   const DEFAULT_PRESET_ID = "classic";
+  function addReadingTile(home) {
+    const tiles=Object.values(home.elements);
+    if(tiles.length!==4 || tiles.some(t=>t.action.id==="books" || t.page || t.w<180 || t.w>220 ||
+        t.h<136 || t.y<40 || (t.y>80 && t.y<210) || t.y>260)) return;
+    if(new Set(tiles.map(t=>Number(t.x>=220)+2*Number(t.y>=210))).size!==4) return;
+    for(const t of tiles) {
+      t.y=t.y<210?52:204;
+      t.h=136;
+      if(t.art) t.artFit="contain";
+    }
+    let key=5;
+    while(home.elements["home_tile_"+key]) key++;
+    home.elements["home_tile_"+key]={kind:"home_tile",name:"阅读",title:"阅读",page:0,
+      x:12,y:356,w:436,h:76,z:50,radius:22,opacity:100,brightness:100,blur:0,locked:false,
+      fill:{type:"solid",color:"#22534d"},textColor:"#ffffff",action:{id:"books"}};
+  }
   var state = clone(BASE);
   var activePresetId = DEFAULT_PRESET_ID;
   var presetUndoStack = [];
@@ -1966,6 +2138,11 @@
   var HOME_MAX_TILES = 32;
   var HOME_ACTIONS = [
     { id: "none", desc: "无操作" },
+    { id: "books", desc: "打开阅读" },
+    { id: "gallery", desc: "打开相册" },
+    { id: "transfer", desc: "打开无线传输" },
+    { id: "pet", desc: "打开桌宠" },
+    { id: "clock", desc: "打开时钟页" },
     { id: "filemgr", desc: "打开文件管理" },
     { id: "music", desc: "打开音乐播放器" },
     { id: "video", desc: "打开视频播放器" },
@@ -2165,7 +2342,9 @@
       for (let i=0;i<hits.length;i++) {
         for (const other of hits.slice(i+1)) if (overlap(hits[i],other)) out.push("警告："+hits[i].name+" 与 "+other.name+" 点击区域重叠");
       }
-      if (!e.close.opacity || e.close.w<32 || e.close.h<32) out.push("提示：建议保留至少 32×32 的可见返回键，点击空白处也可关闭。");
+      if (page==="apps" && hits.some(el=>el.y<40 || el.y+el.h>438)) out.push("提示：顶部 40 px 和底部 22 px 为系统栏，请避开。");
+      if (page==="viewer" && hits.some(el=>overlap(el,e.area))) out.push("警告：照片显示区与按钮重叠，可能影响滑动或点击。");
+      if (e.close && (!e.close.opacity || e.close.w<32 || e.close.h<32)) out.push("提示：建议保留至少 32×32 的可见返回键，避免无法返回。");
     }
     var tap = e.tap, sl = e.slider, gr = e.grabber, tb = e.topbar, v = e.video, c = e.controls;
     if (tap && sl && overlap(tap, sl)) out.push("错误：手势有效区与进度条重叠（拖动进度条会被手势区拦截）");
@@ -3013,7 +3192,7 @@
     $("brightnessReset").onclick=()=>change(100);
   }
   function renderArt(p,el) {
-    const keepState = selected === "wifiPower" || selected === "btPower";
+    const keepState = selected === "wifiPower" || selected === "btPower" || selected.endsWith("Value");
     const box=document.createElement("div");
     box.className="art-panel";
     box.innerHTML='<b>按键图案</b><div class="rowctl"><input id="tileFile" type="file" accept="image/png,image/jpeg,image/webp"></div>'+
@@ -3092,7 +3271,7 @@
     }
     if (el.kind==="menuText") node.style.background="transparent";
     if (el.kind==="menuSlider") node.style.setProperty("--track",el.textColor);
-    if (el.activeColor && (id==="loop0"||id==="fit0"||id==="res2"||id==="btPower")) {
+    if (el.activeColor && (id==="loop0"||id==="fit0"||id==="res2"||id==="tab0"||id==="btPower")) {
       if (el.art || el.fill?.type==="image") node.style.boxShadow="inset 0 0 0 3px "+el.activeColor;
       else node.style.background=el.activeColor;
     } else {
@@ -3398,7 +3577,7 @@
       var labelText = (el.kind === "home_tile") ? (el.title || el.name) : el.name;
       if (el.caption) labelText=el.caption;
       if (id==="wifiPower" || id==="btPower") labelText+=id==="btPower"?" 开":" 关";
-      if (el.kind==="menuPanel"||el.kind==="menuSlider"||(el.art && el.hideTitle && id!=="wifiPower" && id!=="btPower")) labelText="";
+      if (el.kind==="menuPanel"||el.kind==="menuSlider"||(el.art && el.hideTitle && id!=="wifiPower" && id!=="btPower" && !id.endsWith("Value"))) labelText="";
       if (page==="quick" && id.endsWith("Value")) labelText="65%";
       if (page === "video" && id === "pos") labelText = "00:00/--:--";
       n.innerHTML = '<span class="lab">' + esc(labelText) + "</span>";
@@ -3643,7 +3822,7 @@
     $("pageTitle").textContent = document.querySelector('[data-page="'+page+'"]').textContent;
     stage.dataset.overlay=menuPage(page)?"yes":"no";
     $("pageHelp").textContent = "拖动定位，右下角黄块缩放，方向键微调，按住 Shift 移动 10 像素。" +
-      (menuPage(page) ? "可从右侧选择面板、文字、按钮或滑杆。选中色用于当前播放选项，数值随设备变化。" :
+      (APP_PAGES.includes(page) ? "带示例内容的书名、照片和状态由设备更新。请保留返回键和足够的触控空间。" : menuPage(page) ? "可从右侧选择面板、文字、按钮或滑杆。选中色用于当前播放选项，数值随设备变化。" :
        page==="home" ? "选择磁贴上传图案。系统设置中可配置网络、蓝牙、重新扫描和关于。" :
        "手势区仅支持数值调整，音乐和视频的上拉菜单可分别编辑。");
     var tabs = document.querySelectorAll("[data-page]");
@@ -3845,6 +4024,7 @@
         if (srcPage.elements && typeof srcPage.elements === "object") {
           out.home = sanitizeHomePage(srcPage, warnings);
           if (srcVersion<6) migrateLegacyHome(out.home);
+          addReadingTile(out.home);
         }
         continue;
       }
@@ -4054,6 +4234,14 @@
     if (exportPromise) return exportPromise;
     var status = $("exportStatus");
     if (status) status.textContent = "正在按显示尺寸压缩图片…";
+    for(const pg of APP_PAGES) {
+      const back=state[pg].elements.close;
+      if(back && (!back.opacity || back.w<32 || back.h<32)){
+        const message=document.querySelector('[data-page="'+pg+'"]').textContent+"需要至少 32×32 的可见返回键";
+        if(status) status.textContent=message;
+        return Promise.reject(new Error(message));
+      }
+    }
     const budget = {pixels:0};
     exportPromise = Promise.all([prepareExportPage(state.music),prepareExportPage(state.video),clone(state.home),...MENU_PAGES.map(pg=>clone(state[pg]))])
       .then(pages=>Promise.all(pages.map(page=>prepareButtonImages(page,budget))))
@@ -4235,6 +4423,7 @@
   });
   $("addLayerBtn").addEventListener("click", function () { addCustomLayer(); });
   document.addEventListener("keydown", function (ev) {
+    if ($("layoutWorkspace").hidden) return;
     var tag = (ev.target && ev.target.tagName) ? ev.target.tagName : "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (ev.target && ev.target.isContentEditable)) return;
     if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight" && ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
@@ -4331,6 +4520,9 @@
   let busy = false;
 
   function selectWorkspace(pet) {
+    $("toolWorkspace").hidden=true;
+    $("openImages").setAttribute("aria-pressed","false");
+    $("openDevices").setAttribute("aria-pressed","false");
     $("layoutWorkspace").hidden = pet;
     $("petWorkspace").hidden = !pet;
     $("openLayout").setAttribute("aria-pressed", String(!pet));
@@ -4612,6 +4804,7 @@
       const header = new DataView(new ArrayBuffer(30));
       header.setUint32(0, 0x04034b50, true);
       header.setUint16(4, 20, true);
+      if (/[^\x00-\x7f]/.test(path)) header.setUint16(6, 0x800, true);
       header.setUint16(12, 0x21, true);
       header.setUint32(14, crc, true);
       header.setUint32(18, bytes.length, true);
@@ -4906,7 +5099,272 @@
   $("petAdvance").onclick = () => advance(60);
   $("petAdvanceDecay").onclick = () => advance(readCard().care.decay_minutes * 60);
   $("petReset").onclick = resetSimulation;
+  // The converter also works when the editor is opened directly via file://.
+  (() => {
+    const key=document.querySelector('meta[name="s31-host"]').content;
+    const local=/^[0-9a-f]{64}$/.test(key) && location.hostname==="127.0.0.1";
+    const tell=(id,text,bad=false)=>{$(id).textContent=text;$(id).dataset.error=String(bad)};
+    function tools(pictures){
+      $("layoutWorkspace").hidden=$("petWorkspace").hidden=true;
+      $("toolWorkspace").hidden=false;
+      $("imageTools").hidden=!pictures;$("deviceTools").hidden=pictures;
+      for(const id of ["openLayout","openPet","openImages","openDevices"])
+        $(id).setAttribute("aria-pressed",String(id===(pictures?"openImages":"openDevices")));
+    }
+    $("openImages").onclick=$("kitPictures").onclick=()=>tools(true);
+    $("openDevices").onclick=()=>tools(false);
+    $("kitLayout").onclick=()=>selectWorkspace(false);
+    $("kitPet").onclick=()=>selectWorkspace(true);
+    tell("hostNote",local?"本机工具已连接 · 使用期间请保留启动器窗口。":"当前为离线版，可转换图片、打开无线传输。要使用 Windows 工具，请双击项目的 tools\\start_editor.cmd。");
+    const buttons=[...document.querySelectorAll("[data-local]")];
+    for(const btn of buttons){
+      btn.disabled=!local;
+      btn.onclick=async()=>{
+        const action=btn.dataset.local;
+        const data={action,mode:$("kitMode").value,fps:Number($("kitFps").value),size:Number($("kitSize").value),port:$("kitPort").value.trim().toUpperCase()};
+        if(action==="video" && !$("kitSize").reportValidity())return;
+        buttons.forEach(b=>b.disabled=true);
+        tell("hostStatus","正在调用本机工具，请查看 Windows 窗口…");
+        try{
+          const resp=await fetch("/tool",{method:"POST",headers:{"Content-Type":"application/json","X-S31-Editor":key},body:JSON.stringify(data)});
+          const result=await resp.json();
+          tell("hostStatus",result.message||"请重新启动编辑器",!resp.ok);
+        }catch{tell("hostStatus","无法连接本机工具，请重新运行 tools\\start_editor.cmd。",true)}
+        finally{buttons.forEach(b=>b.disabled=false)}
+      };
+    }
+    $("kitMode").onchange=()=>{$("kitFps").disabled=$("kitSize").disabled=$("kitMode").value==="mp4"};
+    $("kitConnect").onclick=()=>{
+      const match=/^(?:http:\/\/)?(\d{1,3}(?:\.\d{1,3}){3})(?::8080)?\/?$/.exec($("kitIp").value.trim());
+      if(!match||match[1].split(".").some(n=>Number(n)>255))return tell("hostStatus","请填写设备显示的 IPv4 地址，端口为 8080。",true);
+      window.open("http://"+match[1].split(".").map(Number).join(".")+":8080/","_blank","noopener,noreferrer");
+    };
+    const presets={album:[920,920,"jpeg","fit"],wall:[460,460,"jpeg","cover"],video:[460,340,"jpeg","cover"],portrait:[220,170,"png","fit"],icon:[96,96,"png","fit"]};
+    for(const [pose,name] of Object.entries(poses))$("kitPose").add(new Option(name,pose));
+    let files=[],index=0,rev=0,current=null,timeout,busy=false;
+    const canvas=$("kitCanvas");
+    const status=(t,b)=>tell("kitStatus",t,b);
+    function controls(){
+      const png=$("kitFormat").value==="png",portrait=$("kitPreset").value==="portrait";
+      $("kitQRow").hidden=png;$("kitARow").hidden=!png;$("kitPoseRow").hidden=!portrait;
+      $("kitQText").textContent="JPEG 质量 "+$("kitQuality").value+"%";
+      $("kitHint").textContent=portrait?"立绘采用透明 PNG，单张上限 128 KiB。应用后可在桌宠页导出角色包。":
+        png?"PNG 最多 150 万像素。适合图标和透明素材。":"JPEG 最多 300 万像素，建议宽高使用 8 的倍数。";
+      $("kitZip").disabled=!files.length||busy;
+      $("kitSave").disabled=$("kitUse").disabled=!current||busy;
+    }
+    function settings(){
+      const w=+$("kitW").value,h=+$("kitH").value,png=$("kitFormat").value==="png";
+      if(![w,h].every(n=>Number.isInteger(n)&&n>0&&n<=3000)||w*h>(png?1500000:3000000))
+        throw Error("尺寸超出设备限制。请使用 1–3000 的整数，并检查总像素数。");
+      if(!png && (w*h)%8)throw Error("JPEG 像素总数需为 8 的倍数，请调整宽度或高度。");
+      return {w,h,png,q:+$("kitQuality").value/100,fit:$("kitFit").value,angle:+$("kitRotate").value,
+        x:+$("kitX").value/100,y:+$("kitY").value/100,bg:$("kitBg").value,alpha:png&&$("kitAlpha").value==="keep",preset:$("kitPreset").value};
+    }
+    async function convert(file,c,s){
+      const {w,h,png,angle}=s;
+      let im;
+      try{im=await createImageBitmap(file,{imageOrientation:"from-image"})}catch{throw Error("图片无法解码")}
+      const iw=im.width,ih=im.height,swap=angle%180!==0,sw=swap?ih:iw,sh=swap?iw:ih;
+      try{
+        c.width=w;c.height=h;
+        const ctx=c.getContext("2d");
+        if(!s.alpha){ctx.fillStyle=s.bg;ctx.fillRect(0,0,w,h)}
+        const k=(s.fit==="cover"?Math.max:Math.min)(w/sw,h/sh);
+        const dw=s.fit==="stretch"?w:sw*k,dh=s.fit==="stretch"?h:sh*k;
+        ctx.imageSmoothingQuality="high";
+        ctx.translate((w-dw)*s.x+dw/2,(h-dh)*s.y+dh/2);
+        ctx.rotate(angle*Math.PI/180);
+        const a=swap?dh:dw,b=swap?dw:dh;
+        ctx.drawImage(im,-a/2,-b/2,a,b);
+      }finally{im.close()}
+      const blob=await new Promise(resolve=>c.toBlob(resolve,png?"image/png":"image/jpeg",s.q));
+      if(!blob || blob.size>4*1024*1024)throw Error("输出超出 4 MiB，请降低质量或尺寸");
+      if(s.preset==="portrait" && blob.size>131072)throw Error("立绘超过 128 KiB，请减少背景细节或改用其他图片");
+      const base=Array.from(file.name.replace(/\.[^.]*$/,"").replace(/[\\/:*?"<>|~\x00-\x1f]/g,"_").replace(/^[. ]+/,"")).slice(0,44).join("")||"image";
+      const name=base+"_"+w+"x"+h+(png?".png":".jpg");
+      return {blob,name,info:iw+" × "+ih+"  →  "+w+" × "+h+"   ·   "+(blob.size/1024).toFixed(1)+" KiB"};
+    }
+    function preview(){
+      const ticket=++rev;
+      clearTimeout(timeout);current=null;controls();status("");
+      canvas.hidden=true;$("kitEmpty").hidden=false;
+      $("kitEmpty").textContent=files.length?"正在生成预览…":"拖入图片，或点击选择 JPG、PNG、WebP、BMP";
+      tell("kitInfo","");
+      if(!files.length)return;
+      timeout=setTimeout(async()=>{
+        try{
+          const tmp=document.createElement("canvas");
+          const result=await convert(files[index],tmp,settings());
+          if(ticket!==rev)return;
+          canvas.width=tmp.width;canvas.height=tmp.height;canvas.getContext("2d").drawImage(tmp,0,0);
+          current=result;canvas.hidden=false;$("kitEmpty").hidden=true;
+          tell("kitInfo",result.info);controls();
+        }catch(e){if(ticket===rev){$("kitEmpty").textContent="预览不可用";status(e.message,true)}}
+      },90);
+    }
+    function select(n){
+      index=n;$("kitQueue").replaceChildren();
+      files.forEach((f,i)=>{
+        const b=element("button",f.name);b.setAttribute("aria-pressed",String(i===n));
+        b.onclick=()=>{if(!busy)select(i)};$("kitQueue").appendChild(b);
+      });
+      tell("kitCount",files.length? (n+1)+" / "+files.length+" 张":"尚未选择");preview();
+    }
+    function load(list){
+      if(busy)return;
+      const items=[...list].filter(f=>/\.(jpe?g|png|webp|bmp)$/i.test(f.name));
+      if(!items.length || items.length>100)return status("请一次选择 1–100 张 JPG、PNG、WebP 或 BMP 图片。",true);
+      files=items;select(0);
+      if(items.length<list.length)status("已跳过不支持的文件。");
+    }
+    $("kitPick").onclick=$("kitDrop").onclick=()=>{if(!busy)$("kitFiles").click()};
+    $("kitDrop").onkeydown=e=>{if(["Enter"," "].includes(e.key)){e.preventDefault();$("kitPick").click()}};
+    $("kitDrop").ondragover=e=>{e.preventDefault();$("kitDrop").classList.add("dragging")};
+    $("kitDrop").ondragleave=()=>$("kitDrop").classList.remove("dragging");
+    $("kitDrop").ondrop=e=>{e.preventDefault();$("kitDrop").ondragleave();load(e.dataTransfer.files)};
+    $("kitFiles").onchange=e=>{load(e.target.files);e.target.value=""};
+    $("kitClear").onclick=()=>{if(!busy){files=[];select(0)}};
+    $("kitPreset").onchange=()=>{
+      const p=presets[$("kitPreset").value];
+      if(p){
+        ["kitW","kitH","kitFormat","kitFit"].forEach((id,i)=>$(id).value=p[i]);
+        $("kitX").value=$("kitY").value=50;$("kitAlpha").value="keep";$("kitRotate").value="0";
+      }
+      preview();
+    };
+    for(const id of ["kitW","kitH","kitFormat","kitFit","kitX","kitY","kitQuality","kitRotate","kitAlpha","kitBg"]){
+      $(id).oninput=()=>{
+        if(["kitW","kitH","kitFormat"].includes(id))$("kitPreset").value="custom";
+        preview();
+      };
+    }
+    $("kitSave").onclick=()=>{if(current)download(current.blob,current.name)};
+    $("kitUse").onclick=async()=>{
+      if(!current || $("kitPreset").value!=="portrait")return;
+      const pose=$("kitPose").value;
+      try{
+        const asset=await prepareImage(new File([current.blob],"pose.png",{type:"image/png"}));
+        replacePortrait(pose,asset);render();selectWorkspace(true);
+      }catch(e){status(e.message,true)}
+    };
+    $("kitZip").onclick=async()=>{
+      if(busy||!files.length)return;
+      busy=true;controls();
+      try{
+        const s=settings(),entries=[],names=new Set(),tmp=document.createElement("canvas");
+        let bytes=0;
+        for(const [i,file] of files.entries()){
+          status("正在转换 "+(i+1)+" / "+files.length+" · "+file.name);
+          const result=await convert(file,tmp,s);
+          bytes+=result.blob.size;
+          if(bytes>128*1024*1024)throw Error("本批输出超过 128 MiB，请分批转换。");
+          let name=result.name;
+          for(let j=2;names.has(name.toLowerCase());j++)name=result.name.replace(/(\.[^.]+)$/,"_"+j+"$1");
+          names.add(name.toLowerCase());
+          entries.push([(["wall","album"].includes(s.preset)?"Pictures/":"")+name,new Uint8Array(await result.blob.arrayBuffer())]);
+        }
+        download(makeZip(entries),"S31-images.zip");status("已打包 "+entries.length+" 张图片。解压后即可使用。");
+      }catch(e){status(e.message,true)}finally{busy=false;controls()}
+    };
+    controls();
+  })();
   loadStarterCard();
+})();
+</script>
+<style>
+#readerStyle{box-sizing:border-box;background:#111b2b;color:#e6edf3;border:1px solid #34445d;border-radius:20px;width:min(810px,95vw);padding:22px;max-height:94vh;overflow:auto}
+#readerStyle::backdrop{background:#030711ba}
+#readerStyle header,#readerStyle label,#readerStyle .bookActions{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#readerStyle header{margin-bottom:16px}
+#readerStyle h2{margin:0;font-size:19px}
+#readerStyle .bookForm{display:grid;grid-template-columns:minmax(0,460px) minmax(214px,1fr);gap:20px}
+#readerStyle canvas{width:100%;height:auto;border-radius:14px}
+#readerStyle label{margin:0 0 16px;font-size:14px}
+#readerStyle input[type=range]{width:112px}
+#readerStyle input[type=color]{width:70px;height:32px}
+#readerStyle p{line-height:1.65;font-size:13px;color:#a8bbd2}
+#readerStyle #bookFeedback{color:#ffcc85}
+#readerStyle button{padding:9px 13px}
+#readerStyle #saveBookStyle{background:#365dc9;color:white}
+@media(max-width:690px){#readerStyle .bookForm{grid-template-columns:1fr}#readerStyle canvas{max-width:340px;margin:auto}}
+</style>
+<dialog id="readerStyle" aria-labelledby="readerTitle">
+<header><h2 id="readerTitle">正文外观</h2><button id="closeBookStyle">关闭</button></header>
+<div class="bookForm">
+<canvas id="bookPreview" width="460" height="460" aria-label="正文预览"></canvas>
+<div>
+<label>纸张颜色<input type="color" id="bookBg" value="#0d1117"></label>
+<label>文字颜色<input type="color" id="bookFg" value="#e6edf3"></label>
+<label>行距 <output id="bookLineOut"></output><input type="range" min="0" max="12" value="2" id="bookLine"></label>
+<label>边距 <output id="bookMarginOut"></output><input type="range" min="8" max="40" value="20" id="bookMargin"></label>
+<label>顶部状态栏<input type="checkbox" id="bookStatus"></label>
+<label>预览大字号<input type="checkbox" id="bookLarge"></label>
+<p id="bookFeedback" aria-live="polite"></p>
+<div class="bookActions"><button id="importBookStyle">导入配置</button><button id="saveBookStyle">导出配置</button></div>
+<input type="file" id="bookFile" accept=".cfg" hidden>
+<p>将 books_reader.cfg 放入 TF 卡的 config 目录。正文配置独立于 theme.json，字号由设备按书籍记忆。预览使用电脑字体。</p>
+</div></div></dialog>
+<script>
+(()=>{
+  const $=id=>document.getElementById(id), dlg=$("readerStyle");
+  const hex=n=>n.toString(16).toUpperCase().padStart(8,"0");
+  function encode(body){
+    let crc=0xffffffff;
+    for(const b of new TextEncoder().encode(body)){
+      crc^=b;
+      for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
+    }
+    return "#BOOKS_READER 1\ncrc="+hex((~crc)>>>0)+"\n"+body;
+  }
+  function lum(color){
+    const [r,g,b]=color.slice(1).match(/../g).map(s=>parseInt(s,16)/255)
+      .map(c=>Math.round(10000*(c<=.04045?c/12.92:((c+.055)/1.055)**2.4)));
+    return Math.round(.2126*r+.7152*g+.0722*b);
+  }
+  function draw(){
+    const bg=$("bookBg").value,fg=$("bookFg").value,line=+$("bookLine").value,m=+$("bookMargin").value;
+    const status=+$("bookStatus").checked,size=$("bookLarge").checked?32:24;
+    const c=$("bookPreview").getContext("2d"),lh=size+1+line;
+    c.fillStyle=bg;c.fillRect(0,0,460,460);c.fillStyle=fg;c.textBaseline="top";
+    if(status){c.font="20px Microsoft YaHei";c.fillText("12:30                  36%                   85%",16,4)}
+    c.font=size+"px Microsoft YaHei";
+    let y=m+status*28;
+    for(const para of ["第三章　山间来信","　　窗外的雨停了。风从竹林深处吹来，带着山泉的凉意。桌上摊着一张旧地图，溪水在纸上弯成细细的银线。","　　小黑把爪子搭在信封上，抬头望向门口。石阶尽头，一盏灯在暮色里慢慢亮了起来。","　　信里只写了一句话：明天日出前，在桥头等我。"]){
+      let x=m;
+      for(const ch of para){
+        if(x+size>460-m){y+=lh;x=m}
+        if(y+lh>460-m)break;
+        c.fillText(ch,x,y);x+=size;
+      }
+      y+=lh;
+    }
+    $("bookLineOut").value=line+" px";$("bookMarginOut").value=m+" px";
+    const a=lum(bg)+500,b=lum(fg)+500,ratio=Math.max(a,b)/Math.min(a,b);
+    $("saveBookStyle").disabled=ratio<4.5;
+    $("bookFeedback").textContent="对比度 "+ratio.toFixed(2)+" : 1"+(ratio<4.5?"，请调至 4.5 以上":"");
+    return encode("bg=0x"+bg.slice(1).toUpperCase()+"\nfg=0x"+fg.slice(1).toUpperCase()+"\nline="+line+"\nmargin="+m+"\nstatus="+status+"\n");
+  }
+  $("openReaderStyle").onclick=()=>{draw();dlg.showModal()};
+  $("closeBookStyle").onclick=()=>dlg.close();
+  dlg.addEventListener("keydown",e=>e.stopPropagation());
+  dlg.oninput=draw;
+  $("saveBookStyle").onclick=()=>{
+    const url=URL.createObjectURL(new Blob([draw()])),a=document.createElement("a");
+    a.href=url;a.download="books_reader.cfg";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  };
+  $("importBookStyle").onclick=()=>$("bookFile").click();
+  $("bookFile").onchange=async e=>{
+    const file=e.target.files[0];if(!file)return;e.target.value="";
+    try{
+      if(file.size>128)throw Error();
+      const raw=await file.text(),body=raw.split("\n").slice(2).join("\n");
+      const v=/^bg=0x([a-f0-9]{6})\nfg=0x([a-f0-9]{6})\nline=(\d+)\nmargin=(\d+)\nstatus=([01])\n$/i.exec(body);
+      if(!v||encode(body)!==raw||+v[3]>12||+v[4]<8||+v[4]>40)throw Error();
+      $("bookBg").value="#"+v[1];$("bookFg").value="#"+v[2];$("bookLine").value=v[3];
+      $("bookMargin").value=v[4];$("bookStatus").checked=v[5]==="1";draw();
+    }catch{$("bookFeedback").textContent="文件格式或校验值不正确，已保留原设置。"}
+  };
 })();
 </script>
 </body>

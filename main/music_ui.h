@@ -12,6 +12,7 @@ extern "C" {
 
 /** 创建音乐页（需在 LVGL 上下文、持有锁时调用） */
 void music_ui_init(void);
+int music_ui_rescan(void);
 
 /** 显示音乐页 */
 void music_ui_show(void);

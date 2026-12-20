@@ -4,8 +4,9 @@
 #include "pet_gif.h"
 #include "theme_ui.h"
 #include "nvs.h"
-#include "home.h"
-#include "filemgr.h"
+#include "app_router.h"
+#include "app_resource.h"
+#include "appcfg.h"
 #include "music_bt.h"
 #include "music_ui.h"
 #include "video_ui.h"
@@ -18,6 +19,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
@@ -37,7 +39,11 @@
 #define PIN_MIC_EN GPIO_NUM_49
 #define COMMAND_TIME_MS 5000
 #define COMMAND_ID_BASE 1
-#define CAPTURE_FRAMES (ASR_SAMPLE_RATE * 4)
+enum { REC_IDLE, REC_HOLD, REC_RELEASE, REC_CANCEL };
+static atomic_uint rec_state, rec_frames, rec_limit;
+static lv_obj_t *rec_button, *limit_button;
+static bool long_pressed;
+static int press_y;
 enum { REQUEST_NONE, REQUEST_LISTEN, REQUEST_GATEWAY };
 enum { PET_SCREEN_W = 460, PET_SCREEN_H = 460, HUD_W = 444, STATUS_LINE_H = 30 };
 
@@ -51,7 +57,9 @@ static const char *const pinyin[COMMAND_COUNT] = {
 static const char *const wake_hint = "嗨乐鑫  ·  喂食 / 休息 / 摸摸头\n打开视频 / 打开音乐 / 打开文件管理器";
 static i2s_chan_handle_t s_rx;
 static atomic_uint scope, request;
-static atomic_bool tts_ready, worker_failed;
+static atomic_bool worker_failed;
+enum { SPEECH_IDLE, SPEECH_WAIT, SPEECH_TEXT, SPEECH_AUDIO };
+static atomic_int online_speech;
 static unsigned next_scope;
 static pet_profile_t profile;
 static pet_care_t care;
@@ -100,7 +108,8 @@ static esp_err_t mic_init(void)
     vTaskDelay(pdMS_TO_TICKS(50));
 
     i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan.dma_desc_num = 6;
+    // Four 25 ms buffers retain 100 ms of capture and release 6400 DMA bytes.
+    chan.dma_desc_num = 4;
     chan.dma_frame_num = 400;
     esp_err_t e = i2s_new_channel(&chan, NULL, &s_rx);
     if (e != ESP_OK) {
@@ -228,30 +237,70 @@ static void consume(recognizer_t *r, const int16_t *pcm, size_t count, unsigned 
     }
 }
 
-// The network task owns the shared PCM buffer until it clears turn_busy.
+// A submitted turn owns the recording even if the user leaves the pet page.
 // Only the voice task may start a turn, and only the UI thread may update labels.
 static atomic_bool turn_busy;
 static pet_turn_t turn;
 enum { ONLINE_REPLY = -2 };
 
-static void gateway_task(void *unused)
+static void finish_turn(void)
 {
-    (void)unused;
+    free((void *)turn.pcm);
+    turn.pcm = NULL;
+    turn.frames = 0;
+    atomic_store(&turn_busy, false);
+}
+
+static void run_turn(void)
+{
     const unsigned generation = turn.generation;
     if (atomic_load(&scope) == generation) {
         char reply[PET_REPLY_TEXT];
-        const char *error = pet_gateway_reply(&turn, reply);
+        const char *error = turn.cloud ? pet_cloud_reply(&turn, profile.persona, reply)
+                                       : pet_gateway_reply(&turn, reply);
         if (atomic_load(&scope) == generation) {
             send_message(generation, error ? error : reply, error ? -1 : ONLINE_REPLY);
-            ESP_LOGI(TAG, "Gateway turn %s", error ? "failed" : "complete");
+            ESP_LOGI(TAG, "%s turn %s", turn.cloud ? "Cloud" : "Gateway", error ? "failed" : "complete");
+            free((void *)turn.pcm);
+            turn.pcm=NULL;
+            if (!error && turn.cloud && music_bt_connected()) {
+                atomic_store(&online_speech,SPEECH_WAIT);
+                pet_wav_t wav;
+                bool played=pet_cloud_speech(reply,&wav) && pet_reply_cloud(wav,generation);
+                if (atomic_load(&scope)==generation)
+                    atomic_store(&online_speech,played?SPEECH_AUDIO:SPEECH_TEXT);
+                ESP_LOGI(TAG,"Cloud speech %s bytes=%u rate=%u",played?"queued":"unavailable",
+                         (unsigned)wav.size,wav.rate);
+            } else atomic_store(&online_speech,SPEECH_TEXT);
         }
     }
-    atomic_store(&turn_busy, false);
-    vTaskDelete(NULL);
+    finish_turn();
 }
 
-static void voice_session(unsigned session, int16_t *recording)
+static void gateway_task(void *unused)
 {
+    (void)unused;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        run_turn();
+    }
+}
+
+// Single producer (voice task), one submitted recording protected by turn_busy.
+// Keep the stack out of the DMA heap and reuse it across turns.
+static bool submit_turn(void)
+{
+    static TaskHandle_t worker;
+    if (!worker && xTaskCreateWithCaps(gateway_task, "pet_gateway", 16384, NULL,
+                                       3, &worker, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+        return false;
+    xTaskNotifyGive(worker);
+    return true;
+}
+
+static void voice_session(unsigned session)
+{
+    int16_t *recording = NULL;
     recognizer_t r = {0};
     int32_t *raw = NULL;
     int16_t *mono = NULL;
@@ -263,13 +312,16 @@ static void voice_session(unsigned session, int16_t *recording)
     if (!raw || !mono) goto failed;
 
     unsigned last = 0;
-    size_t used = 0, recorded = 0;
+    size_t used = 0, recorded = 0, capacity = 0;
     bool gateway = false;
     int64_t last_sound = -1000000;
     for (;;) {
         unsigned generation = atomic_load(&scope);
         if (generation != session) {
-            if (gateway) atomic_store(&turn_busy, false);
+            if (gateway) {
+                free(recording);
+                atomic_store(&turn_busy, false);
+            }
             if (last) i2s_channel_disable(s_rx);
             break;
         }
@@ -291,11 +343,23 @@ static void voice_session(unsigned session, int16_t *recording)
 
         unsigned requested = atomic_exchange(&request, REQUEST_NONE);
         if (requested == REQUEST_GATEWAY && !gateway) {
-            if (atomic_exchange(&turn_busy, true)) continue;
+            if (atomic_exchange(&turn_busy, true)) {
+                rec_state=REC_IDLE;
+                continue;
+            }
             const char *error = pet_gateway_prepare(&turn, generation);
             if (error || atomic_load(&scope) != generation) {
                 if (error) send_message(generation, error, -1);
+                rec_state=REC_IDLE;
                 atomic_store(&turn_busy, false);
+                continue;
+            }
+            capacity = ASR_SAMPLE_RATE * atomic_load(&rec_limit);
+            recording = heap_caps_malloc(capacity * sizeof(*recording), MALLOC_CAP_SPIRAM);
+            if (!recording) {
+                rec_state=REC_IDLE;
+                atomic_store(&turn_busy, false);
+                send_message(generation, "录音内存不足，请稍后再试", -1);
                 continue;
             }
             gateway = true;
@@ -303,7 +367,7 @@ static void voice_session(unsigned session, int16_t *recording)
             recorded = 0;
             r.listening = false;
             r.afe->disable_wakenet(r.afe_data);
-            send_message(generation, "请说话，录音四秒", -1);
+            ESP_LOGI(TAG,"Hold recording limit=%u s",(unsigned)(capacity/ASR_SAMPLE_RATE));
         } else if (requested == REQUEST_LISTEN && !gateway) {
             r.listening = true;
             r.used = 0;
@@ -313,28 +377,44 @@ static void voice_session(unsigned session, int16_t *recording)
         }
 
         size_t bytes = 0;
-        if (i2s_channel_read(s_rx, raw, (size - used) * 2 * sizeof(*raw), &bytes, 200) != ESP_OK) continue;
+        if (i2s_channel_read(s_rx, raw, (size - used) * 2 * sizeof(*raw), &bytes, 200) != ESP_OK) {
+            if (!gateway) continue;
+            rec_state=REC_CANCEL;
+            used=size;
+            bytes=0;
+        }
         size_t frames = bytes / (2 * sizeof(*raw));
         for (size_t i = 0; i < frames; ++i) mono[used++] = raw[2*i] >> 16;
         if (used != size) continue;
         used = 0;
 
         if (gateway) {
-            size_t copy = CAPTURE_FRAMES - recorded;
+            unsigned state=atomic_load(&rec_state);
+            size_t copy = capacity - recorded;
             if (copy > size) copy = size;
+            if (state!=REC_HOLD) copy=0;
             memcpy(recording + recorded, mono, copy * sizeof(*recording));
             recorded += copy;
-            if (recorded < CAPTURE_FRAMES) continue;
+            rec_frames=recorded;
+            if (state==REC_HOLD && recorded<capacity) continue;
+            state=atomic_exchange(&rec_state,REC_IDLE);
             gateway = false;
             turn.pcm = recording;
+            recording = NULL;
             turn.frames = recorded;
-            if (atomic_load(&scope) == generation) {
-                send_message(generation, "正在等待电脑回复", -1);
-                if (xTaskCreate(gateway_task, "pet_gateway", 8192, NULL, 3, NULL) != pdPASS) {
-                    atomic_store(&turn_busy, false);
+            if (state==REC_CANCEL || state==REC_IDLE || recorded<ASR_SAMPLE_RATE/3) {
+                finish_turn();
+                send_message(generation,state==REC_RELEASE?"录音太短，请长按说话":"已取消录音",-1);
+                ESP_LOGI(TAG,"Hold recording discarded");
+            } else if (atomic_load(&scope) == generation) {
+                ESP_LOGI(TAG,"Hold recording send=%u ms mode=%s",
+                         (unsigned)(recorded*1000/ASR_SAMPLE_RATE),recorded==capacity?"limit":"release");
+                send_message(generation, turn.cloud ? "正在等待云端回复" : "正在等待电脑回复", -1);
+                if (!submit_turn()) {
+                    finish_turn();
                     send_message(generation, "内存不足，请稍后再试", -1);
                 }
-            } else atomic_store(&turn_busy, false);
+            } else finish_turn();
             r.afe->reset_buffer(r.afe_data);
             r.afe->enable_wakenet(r.afe_data);
             continue;
@@ -383,17 +463,12 @@ cleanup:
 static void voice_task(void *unused)
 {
     (void)unused;
-    atomic_store(&tts_ready, pet_tts_probe());
-    // A pending network request may still use this buffer after the UI closes.
-    int16_t *recording = NULL;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         unsigned session = atomic_load(&scope);
         if (!session) continue;
         atomic_store(&worker_failed, false);
-        if (!recording) recording = heap_caps_malloc(CAPTURE_FRAMES * sizeof(*recording), MALLOC_CAP_SPIRAM);
-        if (recording) voice_session(session, recording);
-        else atomic_store(&worker_failed, true);
+        voice_session(session);
     }
 }
 
@@ -402,46 +477,56 @@ static uint64_t uptime_seconds(void)
     return esp_timer_get_time() / 1000000;
 }
 
+static bool read_progress(const char *space, pet_progress_t *out)
+{
+    nvs_handle_t handle;
+    if (nvs_open(space, NVS_READONLY, &handle) != ESP_OK) return false;
+    size_t size = sizeof(*out);
+    esp_err_t err = nvs_get_blob(handle, profile.id, out, &size);
+    nvs_close(handle);
+    return err == ESP_OK && size == sizeof(*out) && pet_progress_valid(out);
+}
+
+static esp_err_t write_progress(const char *space, const pet_progress_t *progress)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(space, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, profile.id, progress, sizeof(*progress));
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    return err;
+}
+
 static void load_profile(void)
 {
     if (profile_loaded) return;
     profile_loaded = true;
     pet_profile_defaults(&profile);
-    FILE *file = fopen(profile_path, "rb");
-    if (file) {
-        enum { CONFIG_MAX = 8192 };
-        char *json = heap_caps_malloc(CONFIG_MAX + 1, MALLOC_CAP_SPIRAM);
-        if (json) {
-            size_t size = fread(json, 1, CONFIG_MAX + 1, file);
-            if (size <= CONFIG_MAX && !ferror(file) && !memchr(json, 0, size)) {
-                json[size] = 0;
-                if (!pet_profile_parse(&profile, json)) ESP_LOGW(TAG, "Invalid pet profile");
-            }
-            free(json);
-        }
-        fclose(file);
-    }
+    char *json = (char *)resource_read(profile_path, 8192, true, NULL);
+    if (json && !pet_profile_parse(&profile, json)) ESP_LOGW(TAG, "Invalid pet profile");
+    free(json);
 
     pet_progress_t saved;
-    bool valid = false;
-    nvs_handle_t nvs;
-    if (nvs_open("pet_care_v1", NVS_READONLY, &nvs) == ESP_OK) {
-        size_t size = sizeof(saved);
-        valid = nvs_get_blob(nvs, profile.id, &saved, &size) == ESP_OK && size == sizeof(saved);
-        nvs_close(nvs);
+    bool valid = read_progress("pet_care_v1", &saved);
+    if (!valid && read_progress("pet_care_bak", &saved)) {
+        ESP_LOGW(TAG, "Restored previous pet progress");
+        valid = true;
     }
     pet_care_init(&care, valid ? &saved : NULL, uptime_seconds());
 }
 
 static void save_care(void)
 {
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open("pet_care_v1", NVS_READWRITE, &nvs);
-    if (err == ESP_OK) {
-        err = nvs_set_blob(nvs, profile.id, &care.progress, sizeof(care.progress));
-        if (err == ESP_OK) err = nvs_commit(nvs);
-        nvs_close(nvs);
+    pet_progress_t previous;
+    if (!pet_progress_valid(&care.progress)) return;
+    if (read_progress("pet_care_v1", &previous)) {
+        if (!memcmp(&previous, &care.progress, sizeof(previous))) return;
+        if (write_progress("pet_care_bak", &previous) != ESP_OK)
+            ESP_LOGW(TAG, "Pet backup unavailable");
     }
+    esp_err_t err = write_progress("pet_care_v1", &care.progress);
     if (err != ESP_OK) ESP_LOGW(TAG, "Care save: %s", esp_err_to_name(err));
 }
 
@@ -516,31 +601,24 @@ static bool start_gif(uint8_t *bytes, size_t length)
 
 static bool load_portrait(const char *name)
 {
-    if (!*name) return false;
-    char path[75];
-    snprintf(path, sizeof(path), "/sdcard/pet/%s", name);
-    FILE *file = fopen(path, "rb");
-    if (!file) return false;
-    fseek(file, 0, SEEK_END);
-    long length = ftell(file);
-    rewind(file);
+    if (!name || strlen(name) < 5 || strchr(name, '/')) return false;
+    char path[80];
+    int n = snprintf(path, sizeof(path), "tf:/pet/%s", name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    size_t length = 0;
+    uint8_t *bytes = resource_read(path, PET_ART_MAX_BYTES, false, &length);
     bool success = false;
-    if (length > 24 && length <= PET_ART_MAX_BYTES) {
-        uint8_t *bytes = heap_caps_malloc(length, MALLOC_CAP_SPIRAM);
-        if (bytes && fread(bytes, 1, length, file) == (size_t)length) {
-            const size_t suffix = strlen(name) - 4;
-            if (!strcmp(name + suffix, ".gif")) {
-                success = start_gif(bytes, length);
-                if (success) bytes = NULL;
-            } else if (!bytes[16] && !bytes[17] && !bytes[18] && bytes[19] <= PET_ART_WIDTH &&
-                       !bytes[20] && !bytes[21] && !bytes[22] && bytes[23] <= PET_ART_HEIGHT) {
-                const theme_png_t png = {.png = bytes, .len = length};
-                success = theme_decode_button_png(&png, &portrait);
-            }
+    if (length > 24) {
+        if (!strcmp(name + strlen(name) - 4, ".gif")) {
+            success = start_gif(bytes, length);
+            if (success) bytes = NULL; // GIF decoder retains its input until clear_portrait.
+        } else if (!bytes[16] && !bytes[17] && !bytes[18] && bytes[19] <= PET_ART_WIDTH &&
+                   !bytes[20] && !bytes[21] && !bytes[22] && bytes[23] <= PET_ART_HEIGHT) {
+            const theme_png_t png = {.png = bytes, .len = length};
+            success = theme_decode_button_png(&png, &portrait);
         }
-        free(bytes);
     }
-    fclose(file);
+    free(bytes);
     return success;
 }
 
@@ -654,9 +732,13 @@ static void care_click(lv_event_t *e)
     if (generation) handle_care((pet_action_t)(intptr_t)lv_event_get_user_data(e), generation);
 }
 
-static void leave_pet(void)
+static lv_timer_t *pet_timer;
+
+void pet_hide(void)
 {
+    if (pet_timer) lv_timer_pause(pet_timer);
     atomic_store(&scope, 0);
+    rec_state=REC_CANCEL;
     atomic_store(&request, REQUEST_NONE);
     pet_reply_context(0);
     clear_portrait();
@@ -667,35 +749,88 @@ static void leave_pet(void)
 static void pet_close(lv_event_t *e)
 {
     (void)e;
-    leave_pet();
-    home_show();
+    app_open(APP_HOME);
 }
 
 static void listen_click(lv_event_t *e)
 {
     (void)e;
+    if (rec_state!=REC_IDLE) return;
     atomic_store(&request, REQUEST_LISTEN);
 }
 
-static void gateway_click(lv_event_t *e)
+static void show_limit(void)
+{
+    lv_obj_t *label=lv_obj_get_child(limit_button,0);
+    lv_label_set_text_fmt(label,"上限 %u秒",atomic_load(&rec_limit));
+    lv_obj_center(label);
+}
+
+static void limit_click(lv_event_t *e)
 {
     (void)e;
+    if (rec_state!=REC_IDLE) return;
+    const unsigned choices[]={5,10,15,30,60};
+    unsigned current=rec_limit, next=5;
+    for (unsigned i=0;i<sizeof choices/sizeof *choices;i++)
+        if (choices[i]>current) { next=choices[i]; break; }
+    rec_limit=next;
+    appcfg_set_int("pet_rec_sec",next);
+    show_limit();
+}
+
+static void record_event(lv_event_t *e)
+{
+    lv_event_code_t code=lv_event_get_code(e);
+    if (code==LV_EVENT_PRESSED) {
+        long_pressed=false;
+        lv_point_t p;
+        lv_indev_get_point(lv_indev_get_act(),&p);
+        press_y=p.y;
+        return;
+    }
+    if (code==LV_EVENT_PRESSING || code==LV_EVENT_PRESS_LOST || code==LV_EVENT_RELEASED) {
+        if (code==LV_EVENT_PRESSING) {
+            lv_point_t p;
+            lv_indev_get_point(lv_indev_get_act(),&p);
+            if (press_y-p.y<44) return;
+            long_pressed=true;
+        }
+        unsigned expected=REC_HOLD;
+        atomic_compare_exchange_strong(&rec_state,&expected,
+                                       code==LV_EVENT_RELEASED?REC_RELEASE:REC_CANCEL);
+        return;
+    }
+    if (code==LV_EVENT_SHORT_CLICKED && !long_pressed && !turn_busy) {
+        set_status("长按说话，松开发送，上滑取消");
+        return;
+    }
+    if (code!=LV_EVENT_LONG_PRESSED || long_pressed) return;
+    long_pressed=true;
     if (!settings_wifi_ready()) {
         set_status("请先在下拉菜单开启无线网络");
         return;
     }
-    if (pet_reply_playing()) return;
-    if (atomic_load(&turn_busy)) {
-        set_status("正在对话，请稍等");
+    if (pet_reply_playing()) {
+        set_status("请等播报结束再说话");
         return;
     }
+    if (rec_state!=REC_IDLE || worker_failed) return;
+    if (atomic_load(&turn_busy)) {
+        if (atomic_load(&online_speech)!=SPEECH_WAIT) set_status("正在对话，请稍等");
+        return;
+    }
+    atomic_store(&online_speech,SPEECH_IDLE);
+    rec_frames=0;
+    rec_state=REC_HOLD;
+    lv_label_set_text(status_label,"松开发送，上滑取消");
     atomic_store(&request, REQUEST_GATEWAY);
 }
 
 static void bluetooth_click(lv_event_t *e)
 {
     (void)e;
-    settings_open_bt_audio();
+    app_open(APP_BT_AUDIO);
 }
 
 static void set_fullscreen(bool fullscreen)
@@ -751,13 +886,14 @@ static lv_obj_t *hud_panel(int x, int y, int w, int h)
     return panel;
 }
 
-static void button(lv_obj_t *parent, int x, int y, int width, int height, const char *name,
+static lv_obj_t *button(lv_obj_t *parent, int x, int y, int width, int height, const char *name,
                    lv_event_cb_t callback, void *user_data)
 {
     lv_obj_t *obj = box(parent, x, y, width, height, 10, profile.ui.button);
     lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(obj, callback, LV_EVENT_CLICKED, user_data);
+    if (callback) lv_obj_add_event_cb(obj, callback, LV_EVENT_CLICKED, user_data);
     lv_obj_center(text(obj, 0, 0, name));
+    return obj;
 }
 
 static void paint_stats(void)
@@ -773,6 +909,17 @@ static void ui_update(lv_timer_t *timer)
     (void)timer;
     unsigned generation = atomic_load(&scope);
     if (!generation) return;
+    static int previous=-2;
+    int elapsed=rec_state==REC_HOLD?(int)(rec_frames/(ASR_SAMPLE_RATE/10)):-1;
+    if (elapsed!=previous) {
+        lv_obj_t *label=lv_obj_get_child(rec_button,0);
+        if (elapsed<0) lv_label_set_text(label,"长按说话");
+        else lv_label_set_text_fmt(label,"%d.%d / %u秒",elapsed/10,elapsed%10,atomic_load(&rec_limit));
+        lv_obj_center(label);
+        if ((elapsed<0)!=(previous<0) || previous==-2)
+            lv_obj_set_style_bg_color(rec_button,lv_color_hex(elapsed<0?profile.ui.button:0xb53742),0);
+        previous=elapsed;
+    }
     if (worker_failed) set_status("语音启动失败，请查看串口");
     uint64_t now = uptime_seconds();
     if (pet_care_tick(&care, &profile, now)) {
@@ -785,26 +932,27 @@ static void ui_update(lv_timer_t *timer)
         if (message.generation != generation) continue;
         if (message.action == ONLINE_REPLY) {
             set_status(message.text);
-            if (music_bt_connected()) xQueueOverwrite(speech, &message);
         } else if (message.action < 0) set_status(message.text);
         else if (message.action < PET_ACTION_COUNT) handle_care((pet_action_t)message.action, generation);
         else if (message.action < COMMAND_COUNT) {
-            leave_pet();
             switch (message.action) {
-            case OPEN_VIDEO: video_ui_show(); break;
-            case OPEN_MUSIC: music_ui_show(); break;
-            case OPEN_FILES: filemgr_show(); break;
+            case OPEN_VIDEO: app_open(APP_VIDEO); break;
+            case OPEN_MUSIC: app_open(APP_MUSIC); break;
+            case OPEN_FILES: app_open(APP_FILES); break;
             }
             return;
         }
     }
     char line[88];
-    snprintf(line, sizeof(line), "Wi-Fi %s  蓝牙 %s  TTS %s", settings_wifi_ready() ? "开" : "关",
-             music_bt_connected() ? "已连接" : "未连接", tts_ready ? "就绪" : "备用");
+    int state=atomic_load(&online_speech);
+    snprintf(line, sizeof(line), "Wi-Fi %s  蓝牙 %s  %s", settings_wifi_ready() ? "开" : "关",
+             music_bt_connected() ? "已连接" : "未连接",
+             state==SPEECH_WAIT?"云端合成中":state==SPEECH_TEXT?"仅文字":
+             state==SPEECH_AUDIO?"云端语音":"");
     if (strcmp(line, lv_label_get_text(radios))) lv_label_set_text(radios, line);
 }
 
-void pet_init(void)
+static void pet_init(void)
 {
     if (messages) return;
     messages = xQueueCreate(5, sizeof(pet_message_t));
@@ -846,9 +994,12 @@ static void create_pet_ui(void)
 
     header = hud_panel(8, 8, HUD_W, 46);
     lv_obj_t *name = text(header, 12, 0, profile.name);
-    lv_obj_set_width(name, 250);
+    lv_obj_set_width(name, 122);
     lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
     lv_obj_align(name, LV_ALIGN_LEFT_MID, 12, 0);
+    rec_limit=appcfg_get_int("pet_rec_sec",15);
+    limit_button=button(header, 138, 3, 126, 40, "", limit_click, NULL);
+    show_limit();
     button(header, 270, 3, 78, 40, "全屏", fullscreen_click, NULL);
     button(header, 354, 3, 78, 40, "返回", pet_close, NULL);
 
@@ -872,25 +1023,33 @@ static void create_pet_ui(void)
     for (intptr_t i = 0; i < PET_ACTION_COUNT; ++i)
         button(dock_actions, 8 + i * 144, 0, 140, 42, action_labels[i], care_click, (void *)i);
     button(dock_tools, 8, 0, 140, 42, "点按聆听", listen_click, NULL);
-    button(dock_tools, 152, 0, 140, 42, "联网对话", gateway_click, NULL);
+    rec_button=button(dock_tools, 152, 0, 140, 42, "长按说话", NULL, NULL);
+    lv_obj_add_flag(rec_button,LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_add_event_cb(rec_button,record_event,LV_EVENT_ALL,NULL);
     button(dock_tools, 296, 0, 140, 42, "蓝牙输出", bluetooth_click, NULL);
     paint_stats();
-    lv_timer_create(ui_update, 100, NULL);
+    pet_timer = lv_timer_create(ui_update, 100, NULL);
+}
+
+bool pet_prepare(void)
+{
+    pet_init();
+    return messages && speech;
 }
 
 void pet_open(void)
 {
-    pet_init();
-    if (!messages) return;
     load_profile();
     music_ui_stop_playback();
     video_ui_stop_playback();
     if (!page) create_pet_ui();
-    home_hide();
+    if (pet_timer) lv_timer_resume(pet_timer);
     lv_obj_clear_flag(page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(page);
     atomic_store(&request, REQUEST_NONE);
     xQueueReset(speech);
+    rec_state=REC_IDLE;
+    atomic_store(&online_speech,SPEECH_IDLE);
     pet_reply_context(++next_scope);
     show_pose_until = 0;
     paint_pose(pet_care_idle_pose(&care));

@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 import wave
 
-MAX_PCM = 16000 * 2 * 5
+MAX_PCM = 16000 * 2 * 60
 SYSTEM = "你是桌宠小栀。用自然简短的中文回答，最多两句。"
 
 def read_json(url, body=None, headers=None):
@@ -144,7 +144,7 @@ def handler(config, backend):
                 self.answer(401, "unauthorized")
                 return
             count = self.headers.get("Content-Length", "")
-            if not count.isascii() or not count.isdecimal() or len(count) > 6:
+            if not count.isascii() or not count.isdecimal() or len(count) > len(str(MAX_PCM)):
                 self.answer(400, "content length required")
                 return
             count = int(count)

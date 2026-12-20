@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
+#include "app_resource.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 
@@ -21,6 +22,8 @@
 #include "esp_audio_dec_default.h"
 
 #include "music_player.h"
+#include "perf_monitor.h"
+#include "media_index.h"
 
 static const char *TAG = "music";
 
@@ -82,6 +85,10 @@ static uint8_t *s_push_conv = NULL;          /* 推流重采样临时缓冲 */
 
 static music_file_t *s_files = NULL;   /* PSRAM 动态分配，省内部 RAM */
 static int s_file_count = 0;
+static size_t s_file_capacity;
+static bool s_scan_full, s_scan_error;
+
+bool music_player_scan_incomplete(void) { return s_scan_full || s_scan_error; }
 
 /* 重采样临时缓冲（任务内单线程使用，放 PSRAM） */
 static int16_t *s_stereo_buf = NULL;
@@ -228,15 +235,16 @@ static bool is_media(const char *name, uint8_t *fmt)
 
 static void scan_dir(const char *dir, int depth)
 {
-    if (s_file_count >= MUSIC_MAX_FILES) {
+    if (s_scan_full) {
         return;
     }
     DIR *d = opendir(dir);
     if (!d) {
+        s_scan_error = true;
         return;
     }
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && s_file_count < MUSIC_MAX_FILES) {
+    while (!s_scan_full && (ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') {
             continue;
         }
@@ -247,10 +255,12 @@ static void scan_dir(const char *dir, int depth)
         char path[MUSIC_PATH_MAX];
         int n = snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
         if (n < 0 || n >= (int)sizeof(path)) {
+            s_scan_error = true;
             continue;
         }
         struct stat st;
         if (stat(path, &st) != 0) {
+            s_scan_error = true;
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
@@ -261,8 +271,11 @@ static void scan_dir(const char *dir, int depth)
         }
         uint8_t fmt = MUSIC_FMT_MP3;
         if (is_media(ent->d_name, &fmt)) {
+            void *items = media_reserve(s_files, &s_file_capacity, s_file_count, sizeof(*s_files));
+            if (!items) { s_scan_full = true; break; }
+            s_files = items;
             safe_copy(s_files[s_file_count].path, MUSIC_PATH_MAX, path);
-            s_files[s_file_count].size = (st.st_size > 0) ? (uint32_t)st.st_size : 0;
+            s_files[s_file_count].size = (uint32_t)st.st_size;
             s_files[s_file_count].fmt = fmt;
             s_file_count++;
         }
@@ -273,17 +286,19 @@ static void scan_dir(const char *dir, int depth)
 int music_player_scan(void)
 {
     int64_t t0 = esp_timer_get_time();
+    s_scan_full = s_scan_error = false;
     s_file_count = 0;
     scan_dir(MOUNT_POINT, 0);
     ESP_LOGI(TAG, "扫描完成: %d 首，耗时 %lld ms", s_file_count,
              (long long)((esp_timer_get_time() - t0) / 1000));
+    if (music_player_scan_incomplete()) ESP_LOGW(TAG, "Incomplete media index: %d entries", s_file_count);
     return s_file_count;
 }
 
 /* ---------------- MP3 时长估算 ---------------- */
 static uint32_t mp3_estimate_duration_ms(const char *path)
 {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         return 0;
     }
@@ -380,7 +395,7 @@ static uint32_t mp3_seek_offset(const char *path, uint32_t target_ms, uint32_t d
     if (dur_ms == 0) {
         return 0;
     }
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         return 0;
     }
@@ -482,7 +497,7 @@ static bool wav_seek_offset(const char *path, uint32_t target_ms, uint32_t dur_m
     if (dur_ms == 0) {
         return false;
     }
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = resource_open(path);
     if (!fp) {
         return false;
     }
@@ -599,7 +614,7 @@ static void worker_task(void *arg)
         if (s_play_path[0] == 0) {
             continue;
         }
-        FILE *fp = fopen(s_play_path, "rb");
+        FILE *fp = resource_open(s_play_path);
         if (!fp) {
             ESP_LOGE(TAG, "打开失败: %s", s_play_path);
             s_decode_done = true;
@@ -656,6 +671,7 @@ static void worker_task(void *arg)
                 while (rem > 0 && my_gen == s_cur_gen) {
                     uint32_t want = (rem < FILE_CHUNK) ? rem : FILE_CHUNK;
                     size_t hn = fread(inbuf, 1, want, fp);
+                    perf_media_read(hn);
                     if (hn == 0) {
                         break;
                     }
@@ -684,6 +700,7 @@ static void worker_task(void *arg)
         bool failed = false;
         while (!failed && my_gen == s_cur_gen) {
             size_t n = fread(inbuf, 1, FILE_CHUNK, fp);
+            perf_media_read(n);
             if (!n) break;
             bool eos = feof(fp);
             /* 当文件大小正好是读取块的整数倍，fread 尚未设置 EOF。 */
@@ -757,12 +774,11 @@ static void worker_task(void *arg)
 /* ---------------- 对外接口 ---------------- */
 esp_err_t music_player_init(void)
 {
-    s_files = ps_malloc(sizeof(music_file_t) * MUSIC_MAX_FILES);
     s_rb = ps_malloc(RB_SIZE);
     s_stereo_buf = ps_malloc(sizeof(int16_t) * 4096 * 2);
     s_rb_mtx = xSemaphoreCreateMutex();
     s_cmd_sem = xSemaphoreCreateBinary();
-    if (!s_files || !s_rb || !s_stereo_buf || !s_rb_mtx || !s_cmd_sem) {
+    if (!s_rb || !s_stereo_buf || !s_rb_mtx || !s_cmd_sem) {
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "音频流缓冲: PCM ring=%uKB(~%ums), SD 读取块=%uKB",
@@ -813,7 +829,7 @@ static esp_err_t music_player_start(const char *path, uint32_t start_ms, bool fi
     uint32_t dur = 0;
     uint32_t start_offset = 0;
     if (format == MUSIC_FMT_FLAC) {
-        FILE *fp = fopen(path, "rb");
+        FILE *fp = resource_open(path);
         if (!fp) return ESP_ERR_NOT_FOUND;
         bool valid = flac_stream_info(fp, &dur, &start_offset);
         fclose(fp);
